@@ -339,7 +339,8 @@ pub enum TurnOperation {
     /// on at feed along the profile over the front and down to its level,
     /// then along it, where the insert can follow the front down (where
     /// not, a wall facing the chuck among others, the pass stops at the
-    /// front and what lies behind is left).
+    /// front and what lies behind is left, reported in
+    /// `TurnReport::left_for_another_setup_z_mm` whether bounded or not).
     Rough {
         id: String,
         tool: String,
@@ -729,8 +730,10 @@ pub struct TurnReport {
     /// front larger than them that no pass goes over (#447; #450: the
     /// tool cannot follow its far side down, a wall facing the chuck among
     /// others): left for another operation or chucking, not a failure.
-    /// Ascending; ranges that meet are joined. Reported with a grip or
-    /// bounds only.
+    /// Ascending; ranges that meet are joined. Stretches outside the
+    /// operation's window are reported with a grip or bounds only; for
+    /// roughing, stretches behind a front no pass goes over are reported
+    /// without bounds or a grip too (#453).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left_for_another_setup_z_mm: Vec<[f64; 2]>,
 }
@@ -3346,24 +3349,15 @@ impl<'a> TurnSession<'a> {
                         report.passes += 1;
                     }
                 }
-                // Left for another operation or chucking (bounded only):
-                // the profile outside the window and, in it, what lies
-                // behind a rise no pass gets over (#447, #450), below its top.
-                if window.bounded {
-                    let mut left = window.left.clone();
-                    left.extend(blocked.iter().filter_map(|&peak| {
-                        chucking::behind_peak(
-                            &points,
-                            [z_end, z_top],
-                            peak,
-                            tol,
-                            job.part.z_range(),
-                        )
-                    }));
-                    report.left_for_another_setup_z_mm = chucking::joined(left);
-                } else {
-                    report.left_for_another_setup_z_mm = window.left.clone();
-                }
+                // Left for another operation or chucking: the profile outside
+                // the window (with bounds or a grip) and, in it, what lies
+                // behind a rise no pass gets over (#447, #450, #453), below
+                // its top.
+                let mut left = window.left.clone();
+                left.extend(blocked.iter().filter_map(|&peak| {
+                    chucking::behind_peak(&points, [z_end, z_top], peak, tol, job.part.z_range())
+                }));
+                report.left_for_another_setup_z_mm = chucking::joined(left);
             }
             TurnOperation::Groove {
                 z_from_mm,

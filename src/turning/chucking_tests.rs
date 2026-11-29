@@ -1276,7 +1276,7 @@ fn a_descent_steeper_than_the_insert_follows_is_left_and_a_sharper_insert_roughs
     // degrees: it cannot follow that cone down, so no pass goes over the
     // front (planning one would cut into the part). The passes stop at the
     // front face as type I passes do, and what lies behind it is left:
-    // reported with bounds.
+    // reported without bounds (#453) as well as with bounds.
     let profile = [
         [0., 0., 0.],
         [14., 0., 0.],
@@ -1286,6 +1286,10 @@ fn a_descent_steeper_than_the_insert_follows_is_left_and_a_sharper_insert_roughs
     let j = cone(&profile, rhombic("ccmt", 9.7, 0.4, 16.), rough());
     let plan = planned(&j).unwrap();
     replays(&j, &plan);
+    assert_eq!(
+        plan.reports[1].left_for_another_setup_z_mm,
+        vec![[-60., 0.]]
+    );
     let moves = listed(&plan, "rough");
     assert_eq!(moves[..4], BARREL_ROUGH[..4]);
     assert!(
@@ -1306,7 +1310,8 @@ fn a_descent_steeper_than_the_insert_follows_is_left_and_a_sharper_insert_roughs
         vec![[-60., 0.]]
     );
     // A 35 degree insert on a 93 degree holder trails at 52 degrees: the
-    // same cone is roughed down to its allowance plus one depth of cut.
+    // same cone is roughed down to its allowance plus one depth of cut,
+    // leaving nothing blocked behind the front.
     let j = cone(
         &profile,
         rhombic_at("ccmt", 35., 93., 11., 0.4, 16.),
@@ -1314,6 +1319,7 @@ fn a_descent_steeper_than_the_insert_follows_is_left_and_a_sharper_insert_roughs
     );
     let plan = planned(&j).unwrap();
     replays(&j, &plan);
+    assert!(plan.reports[1].left_for_another_setup_z_mm.is_empty());
     for (i, c) in plan.stock.cells().iter().enumerate() {
         let [a, b] = plan.stock.bin(i);
         if a >= -60. && b <= 0. {
@@ -1325,6 +1331,71 @@ fn a_descent_steeper_than_the_insert_follows_is_left_and_a_sharper_insert_roughs
             assert!(c.outer.upper_mm - part <= 2.3 + 1e-6, "z {a}..{b}: {c:?}");
         }
     }
+}
+
+#[test]
+fn an_unbounded_rough_reports_what_it_leaves_behind_a_collar() {
+    // #453: A_SIDE (20 mm end z 0..-20, 30 mm collar z -20..-40, 24 mm end
+    // z -40..-60) roughed without bounds or a grip. Passes below the collar
+    // stop at its front and cannot follow the vertical far shoulder at z -40;
+    // the unbounded rough reports the blocked stretch with the same
+    // chucking::behind_peak rule a bounded rough uses.
+    let unbounded = job(
+        shelf_bar(16.),
+        &A_SIDE,
+        -67.,
+        None,
+        json!([face(), rough()]),
+    );
+    let plan = planned(&unbounded).unwrap();
+    replays(&unbounded, &plan);
+    assert!(plan.reports[0].left_for_another_setup_z_mm.is_empty());
+    // Planned stock over the 20 mm end and the collar stays at allowance;
+    // behind the collar no pass reaches below the collar's allowance (15.3).
+    radius_is(&plan.stock, -18.5, -1.5, 10.3);
+    radius_is(&plan.stock, -39.5, -21.5, 15.3);
+    radius_is(&plan.stock, -60., -41.5, 15.3);
+    // Exact behind_peak interval: starts at the collar's highest chained
+    // point (the offset arc's tangent corner at z -20 + 1.1 * tan(pi / 148))
+    // and runs to the part's chuck-side end (z -60), covering the 24 mm end.
+    let left = &plan.reports[1].left_for_another_setup_z_mm;
+    assert_eq!(left.len(), 1, "{left:?}");
+    let peak_z = -20. + 1.1 * (std::f64::consts::FRAC_PI_2 / (2. * 37.)).tan();
+    assert!((left[0][0] + 60.).abs() < 1e-9, "{left:?}");
+    assert!((left[0][1] - peak_z).abs() < 1e-9, "{left:?} vs {peak_z}");
+    // Matches a bounded rough whose window covers the whole part (z_to_mm -60).
+    let bounded_all = job(
+        shelf_bar(16.),
+        &A_SIDE,
+        -67.,
+        None,
+        json!([face(), between(rough(), None, Some(-60.))]),
+    );
+    assert_eq!(
+        left,
+        &planned(&bounded_all).unwrap().reports[1].left_for_another_setup_z_mm
+    );
+    // A bounded rough ending at the collar (z_to_mm -40) keeps its existing
+    // leftover [[-60, -40]] unchanged.
+    let to_collar = job(
+        shelf_bar(16.),
+        &A_SIDE,
+        -67.,
+        None,
+        json!([face(), between(rough(), None, Some(-40.))]),
+    );
+    assert_eq!(
+        planned(&to_collar).unwrap().reports[1].left_for_another_setup_z_mm,
+        vec![[-60., -40.]]
+    );
+    // A profile with no blocked front (LONG: only steps up toward the chuck)
+    // still reports empty when roughed unbounded.
+    let stepped = job(shelf_bar(16.), &LONG, -67., None, json!([face(), rough()]));
+    assert!(
+        planned(&stepped).unwrap().reports[1]
+            .left_for_another_setup_z_mm
+            .is_empty()
+    );
 }
 
 /// The unbounded barrel rough's first moves (kind, then the tool tip's

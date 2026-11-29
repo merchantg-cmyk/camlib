@@ -391,8 +391,8 @@ class TurningTest(unittest.TestCase):
                 id, insert=insert, side="outer", hand="right", holder=holder, seat=camlib.TurningSeat(0, 0)
             )
 
-        def posted(tolerance):
-            plan = job(
+        def planned(tolerance):
+            return job(
                 profile=profile,
                 tolerance_mm=tolerance,
                 tools=(
@@ -408,6 +408,8 @@ class TurningTest(unittest.TestCase):
                 ),
                 initial_position_mm=(40, 30),
             ).plan()
+
+        def posted(plan):
             tools = tuple(
                 ToolSetting.for_tool(t, number=i, length_register=i, position_after_mm=plan.program.initial_position_mm)
                 for i, t in enumerate(plan.program.tools, 1)
@@ -439,8 +441,23 @@ class TurningTest(unittest.TestCase):
                 lowering=camlib.LoweringOptions(native_arcs=True),
             )
 
+        tight = planned(1e-3)
+        # The 80-degree rougher trails at 5 degrees and cannot follow the
+        # 30-degree relief down: even unbounded, its report lists the blocked
+        # stretch covering the relief (-16 to -21.9) via behind_peak (#453),
+        # while face and finish stay empty.
+        reports = {r["id"]: r for r in tight.reports}
+        self.assertNotIn("left_for_another_setup_z_mm", reports["face"])
+        self.assertNotIn("left_for_another_setup_z_mm", reports["finish"])
+        left = reports["rough"]["left_for_another_setup_z_mm"]
+        self.assertEqual(len(left), 1)
+        self.assertAlmostEqual(left[0][0], -21.9, places=9)
+        self.assertLessEqual(left[0][0], relief_z)
+        self.assertGreaterEqual(left[0][1], -16)
+        self.assertAlmostEqual(left[0][1], -1.5 + 1.1 * math.tan(math.pi / (8 * 19)), places=9)
+
         with self.assertRaises(Exception) as refused:
-            posted(1e-3)
+            posted(tight)
         message = str(refused.exception)
         self.assertIn("into the part", message)
         self.assertIn("in the program as it was read back", message)
@@ -448,7 +465,7 @@ class TurningTest(unittest.TestCase):
         self.assertIn("setup's tolerance_mm (0.001)", message)
         self.assertNotIn("insert's angles", message)
         # With a setup tolerance the posting fits in, the same program is released.
-        self.assertTrue(posted(2e-3).text)
+        self.assertTrue(posted(planned(2e-3)).text)
 
     def test_linuxcnc_radius_mode_post(self):
         plan = job().plan()

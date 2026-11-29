@@ -343,6 +343,67 @@ class BoundsTest(unittest.TestCase):
             self.assertFalse({"z_from_mm", "z_to_mm"} & set(operation.to_dict()))
         self.assertEqual(camlib.TurnRough("rough", "cnmg", 1.5, 0.2, feed_mm_rev=0.25, rpm=1000).depth_of_cut_mm, 1.5)
 
+    def test_an_unbounded_rough_reports_what_it_leaves_behind_a_collar(self):
+        # #453: A_SIDE (20 mm end z 0..-20, 30 mm collar z -20..-40, 24 mm end
+        # z -40..-60) roughed without bounds or a grip reports the stretch
+        # behind the collar via behind_peak, matching a bounded rough covering
+        # the whole part, while a bounded rough to z -40 keeps [[-60, -40]].
+        stock = camlib.TurnStockSpec(-77, 2, 16)
+        unbounded = job(
+            stock=stock,
+            profile=A_SIDE,
+            chuck_z_mm=-67,
+            operations=(
+                camlib.TurnFace("face", "cnmg", 0, feed_mm_rev=0.15, rpm=1000),
+                camlib.TurnRough("rough", "cnmg", feed_mm_rev=0.25, rpm=1000),
+            ),
+        )
+        plan = unbounded.plan()
+        reports = {r["id"]: r for r in plan.reports}
+        self.assertNotIn("left_for_another_setup_z_mm", reports["face"])
+        left = reports["rough"]["left_for_another_setup_z_mm"]
+        self.assertEqual(len(left), 1)
+        self.assertAlmostEqual(left[0][0], -60, places=9)
+        peak_z = -20 + 1.1 * math.tan(math.pi / (4 * 37))
+        self.assertAlmostEqual(left[0][1], peak_z, places=9)
+        # Stock over the 20 mm end and the collar is at the roughing allowance;
+        # behind the collar, nothing below the collar's allowance is removed.
+        self.assertTrue(
+            all(abs(lo - 10.3) < 1e-6 and abs(hi - 10.3) < 1e-6 for lo, hi in outer(plan.stock, -18.5, -1.5))
+        )
+        self.assertTrue(
+            all(abs(lo - 15.3) < 1e-6 and abs(hi - 15.3) < 1e-6 for lo, hi in outer(plan.stock, -39.5, -21.5))
+        )
+        self.assertTrue(
+            all(abs(lo - 15.3) < 1e-6 and abs(hi - 15.3) < 1e-6 for lo, hi in outer(plan.stock, -60, -41.5))
+        )
+        # Same rule as a bounded rough over the whole part; bounded to -40 unchanged.
+        bounded_all = job(
+            stock=stock,
+            profile=A_SIDE,
+            chuck_z_mm=-67,
+            operations=(
+                camlib.TurnFace("face", "cnmg", 0, feed_mm_rev=0.15, rpm=1000),
+                camlib.TurnRough("rough", "cnmg", feed_mm_rev=0.25, rpm=1000, z_to_mm=-60),
+            ),
+        ).plan()
+        self.assertEqual(left, bounded_all.reports[1]["left_for_another_setup_z_mm"])
+        to_collar = job(
+            stock=stock,
+            profile=A_SIDE,
+            chuck_z_mm=-67,
+            operations=(
+                camlib.TurnFace("face", "cnmg", 0, feed_mm_rev=0.15, rpm=1000),
+                camlib.TurnRough("rough", "cnmg", feed_mm_rev=0.25, rpm=1000, z_to_mm=-40),
+            ),
+        ).plan()
+        self.assertEqual(to_collar.reports[1]["left_for_another_setup_z_mm"], [[-60, -40]])
+        for name in ("fanuc_lathe_post", "centroid_lathe_post"):
+            with self.subTest(post=name):
+                posted = release(unbounded.job, name)
+                self.assertFalse(posted.findings)
+                self.assertEqual(posted.material["gouge"]["assessment"], "within_tolerance")
+
 
 class TwoChuckingsTest(unittest.TestCase):
     """The whole job: a stepped shaft in two chuckings."""

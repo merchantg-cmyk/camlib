@@ -3270,8 +3270,8 @@ roughing setup its allowance.
   over it: planning one would cut into the part. The passes stop at the
   front as type I passes do, and what lies behind it below the front's top
   is left, for a sharper insert (a finishing pass with a 35 degree one, a
-  second rough), a groove or the part's other chucking. With bounds or a
-  grip it is reported in `left_for_another_setup_z_mm`.
+  second rough), a groove or the part's other chucking, and reported in
+  `left_for_another_setup_z_mm` whether the operation is bounded or not.
 - `TurnGroove(z_from_mm, z_to_mm, bottom_radius_mm, peck_mm=None,
   overlap_mm=0.2)`: plunges of a `GrooveInsert` tool across a groove that is
   in the profile (internal grooves with a `side="inner"` tool: in the
@@ -4062,12 +4062,12 @@ lathe `Setup` with its own program. Four declarations make the pair:
   window removes nothing there, unless it goes on over that profile into
   the window along it (type II, see `TurnRough`): a barrel tapered toward
   the chuck is roughed in a window behind its front face that way. Behind a
-  front the tool cannot follow down (a collar's far shoulder at the bound),
-  the window's profile lying below that front is not turned to its
-  allowance; a bounded `TurnRough` (either bound, or a grip) lists it in
-  `left_for_another_setup_z_mm` with the rest of the profile outside the
-  window (ranges that meet are joined). Turn it from the part's other end,
-  or groove it.
+  front the tool cannot follow down (a collar's far shoulder, or a steep
+  thread relief), the profile lying below that front is not turned to its
+  allowance; `TurnRough` lists it in `left_for_another_setup_z_mm` whether
+  bounded or not, joined with any part of the profile outside the window
+  when bounded or held by a grip (ranges that meet are joined). Turn it
+  from the part's other end, finish with a sharper insert, or groove it.
   The bar may be well over the largest diameter (45 mm for a 30 mm collar):
   roughing then leaves a wall at `z_to_mm`, each of its passes leaving it
   at 45 degrees as before, and the finishing pass feeds out along X up
@@ -4086,7 +4086,8 @@ Nothing behind the chuck face is machined, in any setup. With a grip:
 - Roughing and finishing stop at the clearance in front of the chuck face
   (`chuck_z_mm + clearance_mm`), exactly; their reports list the part's z
   ranges they did not turn, `left_for_another_setup_z_mm`, as does a bounded
-  operation without a grip. That is a statement, not a failure.
+  operation without a grip (and an unbounded `TurnRough` behind a front no
+  pass goes over). That is a statement, not a failure.
 - Every move's insert and holder are checked against the chuck face as
   before, the posted program's moves included; a refusal says the jaws hold
   the work behind that face.

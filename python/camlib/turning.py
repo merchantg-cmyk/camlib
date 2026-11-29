@@ -1173,7 +1173,9 @@ class TurnRough:
     its level, then along it (G71 type II), where the insert can follow the
     front down (its trailing side: 180 degrees less the approach and
     included angles). A steeper far side, a wall facing the chuck (behind a
-    collar) among others, is not gone over: what lies behind it is left.
+    collar) among others, is not gone over: what lies behind it is left, and
+    reported in ``left_for_another_setup_z_mm`` whether the operation is
+    bounded or not.
 
     ``z_from_mm``, ``z_to_mm``: the stretch of the profile this operation
     turns (its nose centre works between them; either may be left out). The
@@ -1185,8 +1187,8 @@ class TurnRough:
     the profile, in front of ``z_from_mm`` too, blocks it, and one blocked
     before it enters the window is not cut. The rest of the profile is left
     for another operation or chucking, and the operation's report lists it
-    (``left_for_another_setup_z_mm``), with, behind a front no pass goes
-    over, the window's profile below that front."""
+    (``left_for_another_setup_z_mm``), joined with any stretch behind a
+    front no pass goes over."""
 
     id: str
     tool: str
