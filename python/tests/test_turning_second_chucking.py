@@ -347,10 +347,7 @@ class BoundsTest(unittest.TestCase):
         self.assertEqual(camlib.TurnRough("rough", "cnmg", 1.5, 0.2, feed_mm_rev=0.25, rpm=1000).depth_of_cut_mm, 1.5)
 
     def test_an_unbounded_rough_reports_what_it_leaves_behind_a_collar(self):
-        # #453: A_SIDE (20 mm end z 0..-20, 30 mm collar z -20..-40, 24 mm end
-        # z -40..-60) roughed without bounds or a grip reports the stretch
-        # behind the collar via behind_peak, matching a bounded rough covering
-        # the whole part, while a bounded rough to z -40 keeps [[-60, -40]].
+        # The collar's rear shoulder blocks the rougher's access to the 24 mm end.
         stock = camlib.TurnStockSpec(-77, 2, 16)
         unbounded = job(
             stock=stock,
@@ -371,16 +368,14 @@ class BoundsTest(unittest.TestCase):
         self.assertAlmostEqual(left[0][1], -40, places=9)
         # Stock over the 20 mm end and the collar is at the roughing allowance;
         # behind the collar, nothing below the collar's allowance is removed.
-        self.assertTrue(
-            all(abs(lo - 10.3) < 1e-6 and abs(hi - 10.3) < 1e-6 for lo, hi in outer(plan.stock, -18.5, -1.5))
-        )
-        self.assertTrue(
-            all(abs(lo - 15.3) < 1e-6 and abs(hi - 15.3) < 1e-6 for lo, hi in outer(plan.stock, -39.5, -21.5))
-        )
-        self.assertTrue(
-            all(abs(lo - 15.3) < 1e-6 and abs(hi - 15.3) < 1e-6 for lo, hi in outer(plan.stock, -60, -41.5))
-        )
-        # Same rule as a bounded rough over the whole part; bounded to -40 unchanged.
+        for z0, z1, expected_radius in ((-18.5, -1.5, 10.3), (-39.5, -21.5, 15.3), (-60, -41.5, 15.3)):
+            cells = outer(plan.stock, z0, z1)
+            self.assertTrue(cells)
+            for lower, upper in cells:
+                self.assertAlmostEqual(lower, expected_radius)
+                self.assertAlmostEqual(upper, expected_radius)
+        # The full window reports the same tool limitation. Stopping at the
+        # collar instead leaves the rear end outside the setup's window.
         bounded_all = job(
             stock=stock,
             profile=A_SIDE,

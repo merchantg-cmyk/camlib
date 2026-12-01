@@ -443,20 +443,26 @@ class TurningTest(unittest.TestCase):
             )
 
         tight = planned(1e-3)
-        # The 80-degree rougher trails at 5 degrees and cannot follow the
-        # 30-degree relief down: even unbounded, its report lists the blocked
-        # stretch covering the relief (-16 to -21.9) via behind_peak (#453),
-        # while face and finish stay empty.
+        # The 80-degree rougher cannot follow the 30-degree flank. The relief
+        # runs from the end of the 10 mm radius land to the shoulder at -23.
         reports = {r["id"]: r for r in tight.reports}
-        self.assertNotIn("left_for_another_setup_z_mm", reports["face"])
-        self.assertNotIn("left_for_another_setup_z_mm", reports["finish"])
-        self.assertNotIn("left_for_another_setup_z_mm", reports["rough"])
-        left = reports["rough"]["left_for_another_tool_z_mm"]
-        self.assertEqual(len(left), 1)
-        self.assertAlmostEqual(left[0][0], -21.9, places=9)
-        self.assertLessEqual(left[0][0], relief_z)
-        self.assertGreaterEqual(left[0][1], -16)
-        self.assertAlmostEqual(left[0][1], -16, places=9)
+        for report in reports.values():
+            self.assertNotIn("left_for_another_setup_z_mm", report)
+        for op in ("face", "finish"):
+            self.assertNotIn("left_for_another_tool_z_mm", reports[op])
+        rough = reports["rough"]
+        self.assertEqual(rough["left_for_another_tool_z_mm"], [[-23, -16]])
+        # On the relief floor the stock is still at the land radius plus
+        # the rougher's 0.3 mm allowance.
+        floor = [
+            cell for cell in rough["material"]["findings"] if -21.5 <= cell["z_mm"][0] and cell["z_mm"][1] <= relief_z
+        ]
+        self.assertTrue(floor)
+        for cell in floor:
+            self.assertEqual(cell["residual"], "definite_excess")
+            for radius in cell["actual_radius_mm"]:
+                self.assertAlmostEqual(radius, 10.3)
+            self.assertEqual(cell["target_radius_mm"], [8.2, 8.2])
 
         with self.assertRaises(Exception) as refused:
             posted(tight)
