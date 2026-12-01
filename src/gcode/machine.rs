@@ -375,7 +375,7 @@ impl Dialect {
         }
         // Numeric safety: dwell ticks (seconds / step, and whole milliseconds
         // when cycle_dwell_unit == "ms") stay exact binary64 integers (<= 2^53)
-        // so ceil(seconds / step - 1e-9) never loses integer precision or
+        // so counting up to the next tick never loses integer precision or
         // overflows. The control's own maximum is the declared dwell_max_s.
         const MAX_EXACT_TICKS: f64 = (1u64 << 53) as f64;
         let tick_step = if self.cycle_dwell_unit == "ms" {
