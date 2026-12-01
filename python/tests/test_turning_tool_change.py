@@ -927,10 +927,17 @@ class ByteIdentityTest(unittest.TestCase):
 
 
 # The programs this test's tip-kept setup posted on main before #416 (the
-# Centroid CNC12 and FANUC lathe posts).
+# Centroid CNC12 and FANUC lathe posts), as #468 changed its groove and its
+# part-off, and nothing else: the roughing has turned the stock to X30.6
+# there, so each plunge now rapids from X44 to X34.6 (the clearance above
+# that stock) and pecks from the stock (X28.6, X26.6, X24.6, X24) where it
+# fed from X44 through 6.7 mm of air in nine pecks. The compiled setups and the
+# machine definitions are the ones of before; every .nc hash below (here, in
+# BEFORE_421 and in BOUNDED_NO_TRAVEL_7C7FFBC) differs from the earlier
+# commit's program by those blocks only.
 TIP_KEPT_SHA256 = {
-    "centroid_lathe_post": "10982777b5c20581751af7a7e52386db0ac3a7f0b185f8f07bc3e3876d686f6b",
-    "fanuc_lathe_post": "fa14250eee23c2855837517676be9ab7feca74d1d2853c66a047ac357812e846",
+    "centroid_lathe_post": "081f1911962133d079b543323014b221f5d4672fb12db072d37ac894445aa56c",
+    "fanuc_lathe_post": "a6df6fcdb28fbc8fb764b330526bf1e6cceef3c807e0dc36df054581b2e0a770",
 }
 
 # What the three modes that existed before #421 compiled, declared and posted
@@ -940,23 +947,23 @@ BEFORE_421 = {
     "tip_kept": {
         "setup": "5292485d88d9bb47446b3139321c57bb0c092ade2fdb196e23228966b224d539",
         "centroid_lathe_post.machine": "c36c22928be5ea05f0b6b7a8b96f335f9806b05d8c2d26de464ed83776dec4a1",
-        "centroid_lathe_post.nc": "10982777b5c20581751af7a7e52386db0ac3a7f0b185f8f07bc3e3876d686f6b",
+        "centroid_lathe_post.nc": "081f1911962133d079b543323014b221f5d4672fb12db072d37ac894445aa56c",
         "fanuc_lathe_post.machine": "f58cfaccd754a96cff39968a3631e07179daf1630604058874076a43083263f3",
-        "fanuc_lathe_post.nc": "fa14250eee23c2855837517676be9ab7feca74d1d2853c66a047ac357812e846",
+        "fanuc_lathe_post.nc": "a6df6fcdb28fbc8fb764b330526bf1e6cceef3c807e0dc36df054581b2e0a770",
     },
     "carriage_kept": {
         "setup": "3ab045d70e0af676672ecaaf4021cd18882f9d493fec8da0a1cff2158d6439d3",
         "centroid_lathe_post.machine": "517dad99fd66f45055fd631480776a940839a52e0ae3df6abbeb5cf2c5bd4673",
-        "centroid_lathe_post.nc": "10982777b5c20581751af7a7e52386db0ac3a7f0b185f8f07bc3e3876d686f6b",
+        "centroid_lathe_post.nc": "081f1911962133d079b543323014b221f5d4672fb12db072d37ac894445aa56c",
         "fanuc_lathe_post.machine": "21ba39d7ab04c3645edfa73c90c3494cdbd223f7f2a47ec7b0fc1f804ab103d6",
-        "fanuc_lathe_post.nc": "fa14250eee23c2855837517676be9ab7feca74d1d2853c66a047ac357812e846",
+        "fanuc_lathe_post.nc": "a6df6fcdb28fbc8fb764b330526bf1e6cceef3c807e0dc36df054581b2e0a770",
     },
     "machine_position": {
         "setup": "552421501f7ce69405672bca6cc217bf17502a949978127312952ccf00b69fe9",
         "centroid_lathe_post.machine": "23d9d70bb2eda84ec37e54afb60ed36b718f936371d3fd2d4d08c5a738e18d6f",
-        "centroid_lathe_post.nc": "61d9b3d2f594387a76f99842bfd30761404e1d4087987c38f6cc5dd15c5f4ad7",
+        "centroid_lathe_post.nc": "c39f74545b6bf26cb3eac2ab84565d979906a39c8179962ddf0e8d13fd55ec23",
         "fanuc_lathe_post.machine": "321b899734cd1110ae4599607570039bcd0d6e241c4901d0ba0ec8adf08f7c22",
-        "fanuc_lathe_post.nc": "3776a3ba9ba8f88b8675d494e42761a10068de77dfbeb8acc621c06d7f49ac88",
+        "fanuc_lathe_post.nc": "22d4ced8352ad5f339a1f04510bf06cf92777f9e94da4f812bf5f33bd6077c75",
     },
 }
 
@@ -966,9 +973,9 @@ BEFORE_421 = {
 BOUNDED_NO_TRAVEL_7C7FFBC = {
     "setup": "3955e793414156da957c229b468d7636b6ed4f1b03bfe738887b634ff3c7a5a7",
     "centroid_lathe_post.machine": "3e96541fd9ca511978b7b6a70354cc629408290f6beb8ed5c9e0bcfc38bed172",
-    "centroid_lathe_post.nc": "8b7c0a1655d95b4cf7eb078c9e7940b12e5c85b10f1f656836471e56fd41ebf6",
+    "centroid_lathe_post.nc": "7beb98fb3f3ef064539b6ac71eaf899b5f1f3c973116c65988710c6fd9800560",
     "fanuc_lathe_post.machine": "e40ffac769ce70d04ff45bd98a5a4bdcaf4df0de1fc9b677f2b4b40e83411778",
-    "fanuc_lathe_post.nc": "b79a478a60f987c73acc0c31ee39b98a9f910455de72b48f9b7c4e92e17a6710",
+    "fanuc_lathe_post.nc": "f119fda61e796a4613b5c968f377f6f7a2ed740cf8b187e08267e1a6f0ff5974",
 }
 
 

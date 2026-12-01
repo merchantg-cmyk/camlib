@@ -281,39 +281,58 @@ pub(super) fn clip(points: &[[f64; 2]], lo: f64, hi: f64) -> Vec<Vec<[f64; 2]>> 
 /// the peak, is left for another operation or chucking, like the profile
 /// outside the window.
 ///
-/// Returned: the stretch from the peak (or `hi`, behind it) toward the
-/// chuck while the path stays within `tol` of the peak or below it, if the
-/// path lies lower than the peak by more than `tol` somewhere in it, within
-/// the part's z range `[z_lo, z_hi]`. The tolerance: the planner's chain
-/// round an arc (its chords' corners) stands up to a fraction of it outside
-/// the arc, so the chain round a corner the peak lies on is as high as the
-/// peak within it.
+/// Returned: behind the peak (or `hi`, behind it) toward the chuck, as far
+/// as the path stays within `tol` of the peak or below it, the stretches
+/// where the path lies lower than the peak by more than `tol`, within the
+/// part's z range `[z_lo, z_hi]`. Where the path runs on at the peak's own
+/// level (a diameter in front of a step down), the passes that ran at
+/// that level turned it, and it is not left (#468: the whole stretch was
+/// once returned). The tolerance: the planner's chain round an arc (its
+/// chords' corners) stands up to a fraction of it outside the arc, so the
+/// chain round a corner the peak lies on is as high as the peak within it.
 pub(super) fn behind_peak(
     points: &[[f64; 2]],
     [lo, hi]: [f64; 2],
     peak: [f64; 2],
     tol: f64,
     [z_lo, z_hi]: [f64; 2],
-) -> Option<[f64; 2]> {
-    let level = peak[1] + tol;
-    let piece = clip(points, lo, hi.min(peak[0])).into_iter().next()?;
-    let start = piece[0];
-    if start[1] > level {
-        return None;
+) -> Vec<[f64; 2]> {
+    let (level, floor) = (peak[1] + tol, peak[1] - tol);
+    let Some(piece) = clip(points, lo, hi.min(peak[0])).into_iter().next() else {
+        return vec![];
+    };
+    if piece[0][1] > level {
+        return vec![];
     }
+    // Where the segment from p to q crosses radius v.
+    let cross =
+        |p: [f64; 2], q: [f64; 2], v: f64| p[0] + (v - p[1]) / (q[1] - p[1]) * (q[0] - p[0]);
+    let mut out: Vec<[f64; 2]> = vec![];
+    // Where the stretch below the peak the walk is in began.
+    let mut below = (piece[0][1] < floor).then_some(piece[0][0]);
     let mut end = piece[piece.len() - 1][0];
-    let mut deep = false;
     for w in piece.windows(2) {
         let (p, q) = (w[0], w[1]);
+        if p[1] >= floor && q[1] < floor {
+            below = Some(cross(p, q, floor));
+        } else if p[1] < floor
+            && q[1] >= floor
+            && let Some(from) = below.take()
+        {
+            out.push([cross(p, q, floor), from]);
+        }
         if q[1] > level {
-            end = p[0] + (level - p[1]) / (q[1] - p[1]) * (q[0] - p[0]);
-            deep |= p[1] < peak[1] - tol;
+            end = p[0];
             break;
         }
-        deep |= p[1].min(q[1]) < peak[1] - tol;
     }
-    let range = [end.max(z_lo), start[0].min(z_hi)];
-    (deep && range[1] - range[0] > SLIVER).then_some(range)
+    if let Some(from) = below {
+        out.push([end, from]);
+    }
+    out.into_iter()
+        .map(|r| [r[0].max(z_lo), r[1].min(z_hi)])
+        .filter(|r| r[1] - r[0] > SLIVER)
+        .collect()
 }
 
 /// z ranges, ascending, with those that overlap or meet joined.

@@ -719,8 +719,11 @@ impl DefaultPost {
                     * m.unit();
                 if (written - mm_rev).abs() > m.feed_tolerance_mm_min / m.max_spindle_rpm.max(1.) {
                     return Err(format!(
-                        "feed per revolution {mm_rev} mm is written {word}: not within the feed tolerance at {} rpm; use a feed representable at {} decimals ({})",
-                        m.max_spindle_rpm, m.decimals, m.output_units
+                        "feed per revolution {mm_rev} mm is written {word}: not within the feed tolerance at {} rpm; use a feed representable at {} decimals ({}): the nearest is {} mm",
+                        m.max_spindle_rpm,
+                        m.decimals,
+                        m.output_units,
+                        (written * 1e9).round() / 1e9
                     ));
                 }
                 self.emit(&[d.code("feed_per_rev")?, &word])?;
@@ -1444,7 +1447,28 @@ impl DefaultPost {
                 .ok_or("threading needs its synchronized feed")?;
             let mut all = vec![d.code("thread_synchronized")?.to_string()];
             all.extend(self.words(&[&d.axes[0], &d.axes[2]], &[end[0], end[2]], true)?);
-            all.extend(self.words(&[&d.thread_lead_word], &[feed / rpm], true)?);
+            // The lead as written must be the thread's within the feed
+            // tolerance (#469: a 2 mm lead at 4 decimals in inches is
+            // F0.0787, 1.99898 mm, and was refused only when the program
+            // was read back, as a motion that "differs").
+            let lead = feed / rpm;
+            let word = self.words(&[&d.thread_lead_word], &[lead], true)?;
+            let m = &self.machine;
+            let written: f64 = word[0][d.thread_lead_word.len()..]
+                .parse::<f64>()
+                .map_err(|e| e.to_string())?
+                * m.unit();
+            if (written - lead).abs() > m.feed_tolerance_mm_min / rpm {
+                return Err(format!(
+                    "thread lead {} mm is written {}: not within the feed tolerance at {rpm} rpm; use a lead representable at {} decimals ({}): the nearest is {} mm",
+                    (lead * 1e9).round() / 1e9,
+                    word[0],
+                    m.decimals,
+                    m.output_units,
+                    (written * 1e9).round() / 1e9
+                ));
+            }
+            all.extend(word);
             return self.emit_owned(all);
         }
         let circular = match c {

@@ -1841,7 +1841,7 @@ class GCodePost(PostProcessor):
             raise ValueError(
                 f'feed per revolution {event.mm_rev} mm is written {word}: not within the feed '
                 f'tolerance at {m.max_spindle_rpm} rpm; use a feed representable at '
-                f'{m.decimals} decimals ({m.output_units})'
+                f'{m.decimals} decimals ({m.output_units}): the nearest is {round(written, 9)!r} mm'
             )
         self.emit(d.code('feed_per_rev'), word)
         self._feed_rev = event.mm_rev
@@ -1959,11 +1959,21 @@ class GCodePost(PostProcessor):
                 raise ValueError('threading needs a running spindle and a straight move')
             addresses = [d.axes[0], d.axes[2]]
             values = [c.end[0], c.end[2]]
-            self.emit(
-                d.code('thread_synchronized'),
-                *self.words(addresses, values),
-                *self.words((d.thread_lead_word,), (motion.feed_mm_min / rpm,)),
-            )
+            # The lead as written must be the thread's within the feed
+            # tolerance (#469: a 2 mm lead at 4 decimals in inches is
+            # F0.0787, 1.99898 mm, and was refused only when the program
+            # was read back, as a motion that "differs").
+            m = self.machine
+            lead = motion.feed_mm_min / rpm
+            word = self.words((d.thread_lead_word,), (lead,))
+            written = float(word[0][len(d.thread_lead_word) :]) * (25.4 if m.output_units == 'inch' else 1)
+            if abs(written - lead) > m.feed_tolerance_mm_min / rpm:
+                raise ValueError(
+                    f'thread lead {round(lead, 9)!r} mm is written {word[0]}: not within the feed '
+                    f'tolerance at {rpm} rpm; use a lead representable at '
+                    f'{m.decimals} decimals ({m.output_units}): the nearest is {round(written, 9)!r} mm'
+                )
+            self.emit(d.code('thread_synchronized'), *self.words(addresses, values), *word)
             return
         if isinstance(c, Arc):
             self.select_plane(c.plane)
