@@ -421,7 +421,7 @@ class LinuxCNCInterpreterTest(unittest.TestCase):
     def test_a_qtplasmac_program_with_programmed_heights(self):
         # Pierce height, travel height, a plunge to the cut height and a
         # pierce delay written in the program; small holes at reduced feed.
-        self.assertGreater(self.run_qtplasmac(), 60)
+        self.assertGreater(self.run_qtplasmac(declared={"dwell_max_s": 0.5}), 60)
 
     def test_a_qtplasmac_program_that_marks_then_cuts(self):
         # Part numbers marked, then the parts cut, with a marking and a
