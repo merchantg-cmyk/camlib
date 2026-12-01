@@ -290,6 +290,12 @@ class BoundSourcesTest(unittest.TestCase):
         ).text
         self.assertIn("G4 P2000.\n", nc_p)
 
+    def test_total_pierce_delay_must_fit_in_the_thermal_report(self):
+        with self.assertRaisesRegex(Exception, "total dwell time.*pierce_delay_s"):
+            with thermal_job(pierce_delay_s=1e308).regenerate() as run:
+                for _ in run:
+                    pass
+
     def test_6_timing_settings_beyond_old_caps_accepted_and_invalid_values_name_field(self):
         program, machine = post_fixture()
         high = replace(
@@ -305,6 +311,9 @@ class BoundSourcesTest(unittest.TestCase):
         )
         scheduled = high.schedule(program)
         self.assertGreater(scheduled.motion_seconds, 25.0)
+
+        with self.assertRaisesRegex(ValueError, "motion time.*per_block_s"):
+            replace(high, motion_policy=replace(high.motion_policy, per_block_s=1e308)).schedule(program)
 
         for bad in (0, -1, float("nan"), float("inf")):
             with self.assertRaisesRegex(ValueError, rf"tangential_accel_mm_s2.*{bad}"):

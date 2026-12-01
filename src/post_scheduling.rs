@@ -121,6 +121,14 @@ impl State {
         })
     }
     pub fn complete(&mut self, scheduled: &Scheduled) -> Result<(), String> {
+        let source_seconds = match &scheduled.segment {
+            Some(s) => dynamics::add_seconds(
+                self.summary.source_exact_stop_seconds,
+                s.seconds,
+                s.motion_id,
+            )?,
+            None => self.summary.source_exact_stop_seconds,
+        };
         self.hash
             .update(serde_json::to_vec(&scheduled.authored).map_err(|e| e.to_string())?);
         self.summary.authored_prefix_sha256 = format!("{:x}", self.hash.clone().finalize());
@@ -131,7 +139,7 @@ impl State {
                 s.original_feed_mm_min.is_some()
                     && s.original_feed_mm_min != s.scheduled_feed_mm_min,
             );
-            self.summary.source_exact_stop_seconds += s.seconds;
+            self.summary.source_exact_stop_seconds = source_seconds;
         }
         Ok(())
     }
@@ -148,12 +156,17 @@ impl State {
         } else {
             0.
         };
-        self.summary.decoded_motions += usize::from(decoded.is_some());
-        self.summary.decoded_exact_stop_seconds += time;
+        let decoded_seconds = if let Some(m) = decoded {
+            dynamics::add_seconds(self.summary.decoded_exact_stop_seconds, time, m.id)?
+        } else {
+            self.summary.decoded_exact_stop_seconds
+        };
         let completed = mapping.source_fraction_interval.is_none_or(|r| r[1] == 1.);
         if completed {
             self.complete(scheduled)?;
         }
+        self.summary.decoded_motions += usize::from(decoded.is_some());
+        self.summary.decoded_exact_stop_seconds = decoded_seconds;
         let Event::Motion { motion } = &scheduled.authored else {
             return Ok(None);
         };

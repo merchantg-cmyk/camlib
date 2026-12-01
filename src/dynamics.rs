@@ -243,8 +243,19 @@ pub(crate) fn capped_segment(
         rapid_estimate: original.is_none(),
     };
     time_segment(&mut segment, 0., 0., settings.policy.tangential_accel_mm_s2);
-    segment.seconds += settings.policy.per_block_s;
+    segment.seconds = add_seconds(segment.seconds, settings.policy.per_block_s, motion.id)?;
     Ok(segment)
+}
+
+/// Check the computed duration, including sums of individually finite blocks.
+pub(crate) fn add_seconds(prior: f64, increment: f64, motion_id: u64) -> Result<f64, String> {
+    let seconds = prior + increment;
+    if !seconds.is_finite() {
+        return Err(format!(
+            "motion {motion_id}: motion time exceeds the finite seconds range; check the motion policy and per_block_s"
+        ));
+    }
+    Ok(seconds)
 }
 
 pub(crate) fn time_segment(s: &mut Segment, u: f64, v: f64, a: f64) {
@@ -284,7 +295,7 @@ pub(crate) fn decoded_seconds(
         rapid_estimate: false,
     };
     time_segment(&mut segment, 0., 0., settings.policy.tangential_accel_mm_s2);
-    Ok(segment.seconds + settings.policy.per_block_s)
+    add_seconds(segment.seconds, settings.policy.per_block_s, motion.id)
 }
 
 /// O(n) forward/backward lookahead on one complete, validated program. Returns
@@ -380,9 +391,9 @@ pub fn schedule(
         cancelled(cancel)?;
         time_segment(s, joins[i], joins[i + 1], a);
         if joins[i + 1] == 0. {
-            s.seconds += settings.policy.per_block_s;
+            s.seconds = add_seconds(s.seconds, settings.policy.per_block_s, s.motion_id)?;
         }
-        seconds += s.seconds;
+        seconds = add_seconds(seconds, s.seconds, s.motion_id)?;
         identity.update(s.scheduled_feed_mm_min.unwrap_or(0.).to_le_bytes());
     }
     cancelled(cancel)?;

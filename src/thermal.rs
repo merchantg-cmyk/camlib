@@ -2801,6 +2801,12 @@ impl ThermalCutPlan {
                 _ => {}
             }
         }
+        if !dwell_seconds.is_finite() {
+            return Err(format!(
+                "thermal cut {}: total dwell time exceeds the finite seconds range; check pierce_delay_s and edge start delay_s",
+                op.id
+            ));
+        }
         let report = ThermalCutReport {
             strategy: "thermal_cut",
             geometric_residual_status: ResidualStatus::Pending,

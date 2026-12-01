@@ -85,6 +85,13 @@ fn exact_stop_triangle_and_trapezoid_match_integrated_velocity() {
     }
 }
 #[test]
+fn finite_block_delays_must_have_a_representable_total() {
+    let p = program(vec![line(0., 20.), line(20., 40.)], vec![1200.; 2]);
+    let mut s = settings(JunctionMode::ExactStop);
+    s.policy.per_block_s = f64::MAX;
+    assert!(schedule(&p, s, &|| false).unwrap_err().contains("motion 2: motion time"));
+}
+#[test]
 fn fixed_stop_cost_matches_synthetic_controller_timeline() {
     let p = program(vec![line(0., 20.), line(20., 40.), line(40., 60.)], vec![1200.; 3]);
     let mut s = settings(JunctionMode::ExactStop);
