@@ -430,6 +430,22 @@ fn declared_dwell_max_refuses_longer_dwell_by_name() {
 }
 
 #[test]
+fn dwell_words_use_whole_declared_ticks_within_the_strict_maximum() {
+    for (seconds, step, expected) in [(10., 1., "P10."), (0.25_f64.next_up(), 0.125, "P0.375")] {
+        for canned in [false, true] {
+            let (program, mut machine) = simple_dwell_program("spot", seconds, canned);
+            machine["dialect"]["dwell_max_s"] = json!(10.);
+            machine["dialect"]["dwell_resolution_s"] = json!(step);
+            let posted = post_program(&program, &machine).unwrap();
+            assert!(posted["program"].as_str().unwrap().split_whitespace().any(|w| w == expected));
+        }
+    }
+    let (program, mut machine) = simple_dwell_program("spot", 10.0_f64.next_up(), false);
+    machine["dialect"]["dwell_max_s"] = json!(10.);
+    assert!(post_program(&program, &machine).unwrap_err().contains("GCodeDialect.dwell_max_s"));
+}
+
+#[test]
 fn centroid_dwell_range_327_67_still_applies() {
     let (ok_prog, mut machine) = simple_dwell_program("spot", 327.67, false);
     machine["dialect"]["dwell_resolution_s"] = json!(0.01);

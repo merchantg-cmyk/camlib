@@ -459,7 +459,7 @@ class WinCNCPlasmaPost(GCodePost):
                     f'{prefix}dwell {event.seconds} s cannot be written: '
                     'the dialect declares no dwell range (GCodeDialect.dwell_max_s)'
                 )
-            if not math.isfinite(event.seconds) or event.seconds <= 0 or event.seconds > d.dwell_max_s + 1e-12:
+            if not math.isfinite(event.seconds) or event.seconds <= 0 or event.seconds > d.dwell_max_s:
                 raise ValueError(
                     f'{prefix}dwell {event.seconds} s is outside the controller range (at most {d.dwell_max_s} s, '
                     'GCodeDialect.dwell_max_s)'

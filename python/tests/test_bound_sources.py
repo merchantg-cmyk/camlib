@@ -190,6 +190,19 @@ class BoundSourcesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"10\.5 s.*10 s.*GCodeDialect\.dwell_max_s"):
             dec.read_line("G4 P10.5")
 
+    def test_dwell_words_use_whole_declared_ticks_and_respect_the_maximum(self):
+        for delay, step, expected in ((10, 1, 'P10.'), (math.nextafter(0.25, 1), 0.125, 'P0.375')):
+            for j, machine in ((dwell_job(delay), linuxcnc_mill), (cycle_job(dwell_s=delay), cycle_mill)):
+                dialect = replace(GCodeDialect.linuxcnc(dwell_max_s=10), dwell_resolution_s=step)
+                m = machine(j, dialect=dialect)
+                with self.subTest(delay=delay, step=step, job=j.id):
+                    posted = j.post_nc("top", machine=m, accept={"unchecked_machine"}).text
+                    self.assertIn(expected, posted.split())
+        j = dwell_job(math.nextafter(10.0, 11.0))
+        m = linuxcnc_mill(j, dialect=GCodeDialect.linuxcnc(dwell_max_s=10))
+        with self.assertRaisesRegex(Exception, "GCodeDialect.dwell_max_s"):
+            j.post_nc("top", machine=m, accept={"unchecked_machine"})
+
     def test_3_centroid_327_67_still_applies(self):
         centroid = example("centroid_post")
         ok_job = dwell_job(327.67)

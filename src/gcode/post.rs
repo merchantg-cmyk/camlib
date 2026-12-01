@@ -151,9 +151,20 @@ fn format_g(value: f64) -> String {
         .parse::<f64>()
         .map_or_else(|_| value.to_string(), |v| v.to_string())
 }
-/// `math.floor(math.log10(step) + 1e-9)` digits for a resolution step.
-fn step_digits(step: f64) -> usize {
-    (-(step.log10() + 1e-9).floor()).max(0.) as usize
+/// Decimal seconds for a whole number of controller ticks. The shortest
+/// decimal step has at most 17 significant digits and the dialect bounds
+/// the tick count to 2^53, so their integer product fits in u128.
+fn dwell_seconds_text(step: f64, ticks: u64) -> String {
+    let decimal = step.to_string();
+    let (whole, fraction) = decimal.split_once('.').unwrap_or((&decimal, ""));
+    let coefficient: u128 = format!("{whole}{fraction}")
+        .parse()
+        .expect("finite decimal step <= 1");
+    let digits = fraction.len();
+    let product = coefficient * u128::from(ticks);
+    let mut text = format!("{product:0width$}", width = digits + 1);
+    text.insert(text.len() - digits, '.');
+    text.trim_end_matches('0').to_owned()
 }
 /// The part of a block every decoder reads: before its first `;` and, when
 /// the dialect makes them comments, outside parentheses. None for
@@ -748,34 +759,8 @@ impl DefaultPost {
                 Ok(())
             }
             Event::Dwell { seconds } => {
-                // Rounded up to the controller's dwell resolution: never shorter.
-                // Checked against the dialect's declared dwell_max_s (none => refused).
-                let prefix = self
-                    .operation
-                    .as_deref()
-                    .map_or(String::new(), |op| format!("{op}: "));
-                let Some(max_s) = d.dwell_max_s else {
-                    return Err(format!(
-                        "{prefix}dwell {seconds} s cannot be written: the dialect declares no dwell range (GCodeDialect.dwell_max_s)"
-                    ));
-                };
-                let step = d.dwell_resolution_s;
-                if !seconds.is_finite() || *seconds <= 0. || *seconds > max_s + 1e-12 {
-                    return Err(format!(
-                        "{prefix}dwell {seconds} s is outside the controller range {step}..{max_s} s (GCodeDialect.dwell_resolution_s, GCodeDialect.dwell_max_s)"
-                    ));
-                }
-                let ticks = (seconds / step - 1e-9).ceil();
-                if ticks.is_nan() || ticks < 1. || ticks * step > max_s + 1e-12 {
-                    return Err(format!(
-                        "{prefix}dwell {seconds} s is outside the controller range {step}..{max_s} s (GCodeDialect.dwell_resolution_s, GCodeDialect.dwell_max_s)"
-                    ));
-                }
-                let text = format!("{:.*}", step_digits(step), ticks * step);
-                self.emit(&[
-                    d.code("dwell")?,
-                    &format!("{}{}", d.dwell_word, rstrip(&text, '0')),
-                ])
+                let text = self.dwell_value(*seconds, false)?;
+                self.emit(&[d.code("dwell")?, &format!("{}{text}", d.dwell_word)])
             }
             Event::Cycle { .. } => self.on_cycle(event),
         }
@@ -1402,7 +1387,10 @@ impl DefaultPost {
             words.push(if q.contains('.') { q } else { q + "." });
         }
         if let Some(s) = dwell_s {
-            words.push(self.cycle_dwell(*s)?);
+            words.push(format!(
+                "P{}",
+                self.dwell_value(*s, d.cycle_dwell_unit == "ms")?
+            ));
         }
         words.extend(self.words(&[d.feed_word.as_str()], &[*feed_mm_min], true)?);
         let mut all = vec![d.code(effect)?.to_string()];
@@ -1413,8 +1401,9 @@ impl DefaultPost {
         Ok(())
     }
 
-    /// The G82/G89/G76 P word, rounded up to the controller resolution.
-    fn cycle_dwell(&self, seconds: f64) -> Result<String, String> {
+    /// Round up to the first controller tick whose written duration covers
+    /// the request. Compare the actual decimal word at both range boundaries.
+    fn dwell_value(&self, seconds: f64, milliseconds: bool) -> Result<String, String> {
         let d = &self.machine.dialect;
         let prefix = self
             .operation
@@ -1425,34 +1414,40 @@ impl DefaultPost {
                 "{prefix}dwell {seconds} s cannot be written: the dialect declares no dwell range (GCodeDialect.dwell_max_s)"
             ));
         };
-        if d.cycle_dwell_unit == "ms" {
-            if !seconds.is_finite() || seconds <= 0. || seconds > max_s + 1e-12 {
-                return Err(format!(
-                    "{prefix}dwell {seconds} s is outside the controller range 0.001..{max_s} s (GCodeDialect.dwell_max_s)"
-                ));
-            }
-            let ms = (seconds * 1000. - 1e-9).ceil();
-            if ms.is_nan() || ms < 1. || ms > max_s * 1000. {
-                return Err(format!(
-                    "{prefix}dwell {seconds} s is outside the controller range 0.001..{max_s} s (GCodeDialect.dwell_max_s)"
-                ));
-            }
-            return Ok(format!("P{ms}"));
-        }
-        let step = d.dwell_resolution_s;
-        if !seconds.is_finite() || seconds <= 0. || seconds > max_s + 1e-12 {
-            return Err(format!(
+        let step = if milliseconds {
+            0.001
+        } else {
+            d.dwell_resolution_s
+        };
+        let outside = || {
+            format!(
                 "{prefix}dwell {seconds} s is outside the controller range {step}..{max_s} s (GCodeDialect.dwell_resolution_s, GCodeDialect.dwell_max_s)"
-            ));
+            )
+        };
+        if !seconds.is_finite() || seconds <= 0. || seconds > max_s {
+            return Err(outside());
         }
-        let ticks = (seconds / step - 1e-9).ceil();
-        if ticks.is_nan() || ticks < 1. || ticks * step > max_s + 1e-12 {
-            return Err(format!(
-                "{prefix}dwell {seconds} s is outside the controller range {step}..{max_s} s (GCodeDialect.dwell_resolution_s, GCodeDialect.dwell_max_s)"
-            ));
+        let mut ticks = (seconds / step).floor() as u64;
+        // Division can round across an integer tick at the precision limit.
+        // Compare seconds as the decoder reads them, including at exact ticks.
+        while ticks > 1 && dwell_seconds_text(step, ticks - 1).parse::<f64>().unwrap() >= seconds {
+            ticks -= 1;
         }
-        let text = format!("{:.*}", step_digits(step), ticks * step);
-        Ok(format!("P{}", rstrip(&text, '0')))
+        loop {
+            let text = dwell_seconds_text(step, ticks);
+            let written: f64 = text.parse().unwrap();
+            if written > max_s || ticks > 1 << 53 {
+                return Err(outside());
+            }
+            if written >= seconds {
+                return Ok(if milliseconds {
+                    ticks.to_string()
+                } else {
+                    text
+                });
+            }
+            ticks += 1;
+        }
     }
 
     fn on_motion(&mut self, motion: &Motion) -> Result<(), String> {

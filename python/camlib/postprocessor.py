@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal, localcontext
 from itertools import islice
 import math
 import json
@@ -493,7 +494,7 @@ class GCodeDialect:
             )
         # Numeric safety: dwell ticks (seconds / step, and whole milliseconds
         # when cycle_dwell_unit == 'ms') stay exact binary64 integers (<= 2^53)
-        # so ceil(seconds / step - 1e-9) never loses integer precision or
+        # so counting up to the next representable tick never loses precision or
         # overflows. The control's own maximum is the declared dwell_max_s.
         tick_step = min(self.dwell_resolution_s, 1e-3) if self.cycle_dwell_unit == 'ms' else self.dwell_resolution_s
         if (
@@ -1913,31 +1914,8 @@ class GCodePost(PostProcessor):
         self._spindle_on = False
 
     def on_dwell(self, event):
-        # Rounded up to the controller's dwell resolution: never shorter.
-        # Checked against the dialect's declared dwell_max_s (None => refused).
         d = self.machine.dialect
-        op = getattr(self, '_operation', None)
-        prefix = f'{op}: ' if op else ''
-        if d.dwell_max_s is None:
-            raise ValueError(
-                f'{prefix}dwell {event.seconds} s cannot be written: '
-                'the dialect declares no dwell range (GCodeDialect.dwell_max_s)'
-            )
-        step = d.dwell_resolution_s
-        if not math.isfinite(event.seconds) or event.seconds <= 0 or event.seconds > d.dwell_max_s + 1e-12:
-            raise ValueError(
-                f'{prefix}dwell {event.seconds} s is outside the controller range {step}..{d.dwell_max_s} s '
-                '(GCodeDialect.dwell_resolution_s, GCodeDialect.dwell_max_s)'
-            )
-        ticks = math.ceil(event.seconds / step - 1e-9)
-        if not 1 <= ticks or ticks * step > d.dwell_max_s + 1e-12:
-            raise ValueError(
-                f'{prefix}dwell {event.seconds} s is outside the controller range {step}..{d.dwell_max_s} s '
-                '(GCodeDialect.dwell_resolution_s, GCodeDialect.dwell_max_s)'
-            )
-        digits = max(0, -math.floor(math.log10(step) + 1e-9))
-        # Always with a decimal point: no control reads it as milliseconds.
-        self.emit(d.code('dwell'), d.dwell_word + f'{ticks * step:.{digits}f}'.rstrip('0'))
+        self.emit(d.code('dwell'), d.dwell_word + self._dwell_value(event.seconds, milliseconds=False))
 
     def on_cycle(self, event):
         """One cycle block per hole (declared G98/G99 return), or nothing when the dialect
@@ -1996,7 +1974,9 @@ class GCodePost(PostProcessor):
             self.select_plane('xy')
 
     def cycle_dwell(self, seconds):
-        """The G82/G89/G76 P word, rounded up to the controller resolution."""
+        return 'P' + self._dwell_value(seconds, milliseconds=self.machine.dialect.cycle_dwell_unit == 'ms')
+
+    def _dwell_value(self, seconds, *, milliseconds):
         d = self.machine.dialect
         op = getattr(self, '_operation', None)
         prefix = f'{op}: ' if op else ''
@@ -2005,33 +1985,34 @@ class GCodePost(PostProcessor):
                 f'{prefix}dwell {seconds} s cannot be written: '
                 'the dialect declares no dwell range (GCodeDialect.dwell_max_s)'
             )
-        if d.cycle_dwell_unit == 'ms':
-            if not math.isfinite(seconds) or seconds <= 0 or seconds > d.dwell_max_s + 1e-12:
-                raise ValueError(
-                    f'{prefix}dwell {seconds} s is outside the controller range 0.001..{d.dwell_max_s} s '
-                    '(GCodeDialect.dwell_max_s)'
-                )
-            ms = math.ceil(seconds * 1000 - 1e-9)
-            if not 1 <= ms <= d.dwell_max_s * 1000:
-                raise ValueError(
-                    f'{prefix}dwell {seconds} s is outside the controller range 0.001..{d.dwell_max_s} s '
-                    '(GCodeDialect.dwell_max_s)'
-                )
-            return f'P{ms}'
-        step = d.dwell_resolution_s
-        if not math.isfinite(seconds) or seconds <= 0 or seconds > d.dwell_max_s + 1e-12:
-            raise ValueError(
-                f'{prefix}dwell {seconds} s is outside the controller range {step}..{d.dwell_max_s} s '
-                '(GCodeDialect.dwell_resolution_s, GCodeDialect.dwell_max_s)'
-            )
-        ticks = math.ceil(seconds / step - 1e-9)
-        if not 1 <= ticks or ticks * step > d.dwell_max_s + 1e-12:
-            raise ValueError(
-                f'{prefix}dwell {seconds} s is outside the controller range {step}..{d.dwell_max_s} s '
-                '(GCodeDialect.dwell_resolution_s, GCodeDialect.dwell_max_s)'
-            )
-        digits = max(0, -math.floor(math.log10(step) + 1e-9))
-        return 'P' + f'{ticks * step:.{digits}f}'.rstrip('0')
+        step = 0.001 if milliseconds else d.dwell_resolution_s
+        outside = (
+            f'{prefix}dwell {seconds} s is outside the controller range {step}..{d.dwell_max_s} s '
+            '(GCodeDialect.dwell_resolution_s, GCodeDialect.dwell_max_s)'
+        )
+        if not math.isfinite(seconds) or seconds <= 0 or seconds > d.dwell_max_s:
+            raise ValueError(outside)
+        # Multiply decimal ticks exactly (17 significant digits in the
+        # resolution and at most 16 in the tick count). Compare the word as
+        # the decoder reads it, including at a tick or the controller maximum.
+        with localcontext() as ctx:
+            ctx.prec = 34
+            resolution = Decimal(str(step))
+            ticks = math.floor(seconds / step)
+            while ticks > 1 and float((ticks - 1) * resolution) >= seconds:
+                ticks -= 1
+            while ticks <= 1 << 53:
+                duration = ticks * resolution
+                written = float(duration)
+                if written > d.dwell_max_s:
+                    break
+                if written >= seconds:
+                    if milliseconds:
+                        return str(ticks)
+                    text = format(duration, 'f')
+                    return text.rstrip('0') if '.' in text else text + '.'
+                ticks += 1
+        raise ValueError(outside)
 
     def on_motion(self, motion):
         d = self.machine.dialect
