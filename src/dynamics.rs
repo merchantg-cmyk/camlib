@@ -193,14 +193,26 @@ pub(crate) fn capped_segment(
     if let Some(limit) = settings.max_normal_accel_mm_s2 {
         let at_unit = path.nominal_normal_acceleration(60.)?;
         if at_unit > 0. {
-            cap = cap.min(60. * (limit / at_unit).sqrt());
+            let ratio = limit / at_unit;
+            let max_speed = if ratio.is_normal() {
+                ratio.sqrt()
+            } else {
+                limit.sqrt() / at_unit.sqrt()
+            };
+            cap = cap.min(60. * max_speed);
         }
     }
     if let Some(limits) = settings.max_axis_feed_mm_min {
         let peaks = path.nominal_axis_feed(60., &settings.work_to_machine)?;
         for k in 0..3 {
             if peaks[k] > 0. {
-                cap = cap.min(60. * limits[k] / peaks[k]);
+                let scaled = 60. * limits[k];
+                let max_feed = if scaled.is_finite() {
+                    scaled / peaks[k]
+                } else {
+                    limits[k] / (peaks[k] / 60.)
+                };
+                cap = cap.min(max_feed);
             }
         }
     }
@@ -222,13 +234,13 @@ pub(crate) fn capped_segment(
             feed = cap;
         }
     }
-    if !feed.is_finite() || feed < 1e-6 {
+    let speed = feed / 60.;
+    if !speed.is_finite() || speed <= 0. {
         return Err(format!(
             "motion {} has no representable positive scheduled feed",
             motion.id
         ));
     }
-    let speed = feed / 60.;
     let mut segment = Segment {
         event_index,
         motion_id: motion.id,
@@ -258,18 +270,33 @@ pub(crate) fn add_seconds(prior: f64, increment: f64, motion_id: u64) -> Result<
     Ok(seconds)
 }
 
+/// Euclidean norm of the speed terms in v² = u² + 2as, without
+/// squaring a large speed or underflowing the square of a small one.
+fn speed_norm(x: f64, y: f64, z: f64) -> f64 {
+    let scale = x.max(y).max(z);
+    if scale == 0. {
+        return 0.;
+    }
+    scale * ((x / scale).powi(2) + (y / scale).powi(2) + (z / scale).powi(2)).sqrt()
+}
+
 pub(crate) fn time_segment(s: &mut Segment, u: f64, v: f64, a: f64) {
-    let peak = (a * s.length_mm + (u * u + v * v) / 2.)
-        .sqrt()
-        .min(s.speed_cap_mm_s)
-        .max(u.max(v));
-    let acc = (peak - u).max(0.);
-    let dec = (peak - v).max(0.);
-    let ramps = (acc * (peak + u) + dec * (peak + v)) / (2. * a);
+    // The uncapped peak satisfies vp² = aL + (u² + v²)/2.
+    let peak = speed_norm(
+        a.sqrt() * s.length_mm.sqrt(),
+        u * std::f64::consts::FRAC_1_SQRT_2,
+        v * std::f64::consts::FRAC_1_SQRT_2,
+    )
+    .min(s.speed_cap_mm_s)
+    .max(u.max(v));
+    let accel_s = (peak - u).max(0.) / a;
+    let decel_s = (peak - v).max(0.) / a;
+    // Each ramp covers its duration times its mean speed.
+    let ramps = accel_s * ((peak + u) * 0.5) + decel_s * ((peak + v) * 0.5);
     s.entry_mm_s = u;
     s.exit_mm_s = v;
     s.peak_mm_s = peak;
-    s.seconds = (acc + dec) / a + (s.length_mm - ramps).max(0.) / peak;
+    s.seconds = accel_s + decel_s + (s.length_mm - ramps).max(0.) / peak;
 }
 
 /// Use the actual decoded feed, without applying a scheduling reserve twice.
@@ -378,13 +405,19 @@ pub fn schedule(
     let a = settings.policy.tangential_accel_mm_s2;
     for i in (0..segments.len()).rev() {
         cancelled(cancel)?;
-        joins[i] =
-            joins[i].min((joins[i + 1] * joins[i + 1] + 2. * a * segments[i].length_mm).sqrt());
+        joins[i] = joins[i].min(speed_norm(
+            joins[i + 1],
+            a.sqrt() * (2. * segments[i].length_mm).sqrt(),
+            0.,
+        ));
     }
     for i in 0..segments.len() {
         cancelled(cancel)?;
-        joins[i + 1] =
-            joins[i + 1].min((joins[i] * joins[i] + 2. * a * segments[i].length_mm).sqrt());
+        joins[i + 1] = joins[i + 1].min(speed_norm(
+            joins[i],
+            a.sqrt() * (2. * segments[i].length_mm).sqrt(),
+            0.,
+        ));
     }
     let mut seconds = 0.;
     for (i, s) in segments.iter_mut().enumerate() {
