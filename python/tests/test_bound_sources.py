@@ -191,7 +191,11 @@ class BoundSourcesTest(unittest.TestCase):
             dec.read_line("G4 P10.5")
 
     def test_dwell_words_use_whole_declared_ticks_and_respect_the_maximum(self):
-        for delay, step, expected in ((10, 1, 'P10.'), (math.nextafter(0.25, 1), 0.125, 'P0.375')):
+        for delay, step, expected in (
+            (10, 1, 'P10.'),
+            (0.375, 0.125, 'P0.375'),
+            (math.nextafter(0.25, 1), 0.0025, 'P0.2525'),
+        ):
             for j, machine in ((dwell_job(delay), linuxcnc_mill), (cycle_job(dwell_s=delay), cycle_mill)):
                 dialect = replace(GCodeDialect.linuxcnc(dwell_max_s=10), dwell_resolution_s=step)
                 m = machine(j, dialect=dialect)
