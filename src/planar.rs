@@ -16,6 +16,7 @@ mod constructed;
 mod difference;
 mod envelope;
 mod offset;
+pub(crate) mod segment_distance;
 
 /// Each vertex is [x_mm, y_mm, bulge_to_next], bulge=tan(signed_sweep/4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -647,6 +648,43 @@ impl PreparedRegion {
             numerical_guard_mm: self.epsilon,
             boundary_error_mm: self.definition.boundary_error_mm,
         }
+    }
+    /// Every boundary segment (outer loops and holes) as a line or arc
+    /// piece in the region's coordinates, for distance bounds
+    /// (`segment_distance`).
+    pub(crate) fn boundary_pieces(&self) -> Vec<segment_distance::Piece> {
+        use segment_distance::Piece;
+        let o = self.origin;
+        let mut pieces = Vec::new();
+        for b in self.shape.ccw_plines.iter().chain(&self.shape.cw_plines) {
+            for (v1, v2) in b.polyline.iter_segments() {
+                let a = [v1.x + o[0], v1.y + o[1]];
+                let e = [v2.x + o[0], v2.y + o[1]];
+                if v1.bulge_is_zero() {
+                    pieces.push(Piece::Line { a, b: e });
+                } else {
+                    let (radius, c) = seg_arc_radius_and_center(v1, v2);
+                    let center = [c.x + o[0], c.y + o[1]];
+                    let angle = (a[1] - center[1]).atan2(a[0] - center[0]);
+                    let sweep = 4. * v1.bulge.atan();
+                    // The pline's own ends, which the arc's circle holds
+                    // within rounding (covered by the caller's slack).
+                    pieces.push(Piece::Arc {
+                        a,
+                        b: e,
+                        center,
+                        radius,
+                        angle,
+                        sweep,
+                    });
+                }
+            }
+        }
+        pieces
+    }
+    /// The numerical guard of the region's own arithmetic.
+    pub(crate) fn numerical_guard_mm(&self) -> f64 {
+        self.epsilon
     }
     /// The region's bounding box `[min x, min y, max x, max y]` (outer
     /// loops, arcs included), or None when it is empty.

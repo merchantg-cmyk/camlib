@@ -3,6 +3,7 @@ TurningSetup, run like any setup (each move checked and streamed with its
 stock change), posted (LinuxCNC radius mode G8 with G18 arcs; diameter X
 words) and read back."""
 
+import math
 import unittest
 from pathlib import Path
 from dataclasses import dataclass, fields, replace
@@ -538,6 +539,18 @@ class TurningTest(unittest.TestCase):
         g33 = [line for line in nc if line.startswith("G33")]
         self.assertEqual(len(g33), 7)
         self.assertTrue(all(line.endswith("K2") for line in g33), g33)
+        # A lead the control cannot write is refused by name, with the
+        # nearest one it can (#469: 2 mm at 4 decimals in inches is K0.0787,
+        # 1.99898 mm; it was refused only when read back, as a motion that
+        # "differs"). A lead it writes exactly posts.
+        import dataclasses
+
+        inch = dataclasses.replace(m, output_units='inch', decimals=4)
+        with self.assertRaisesRegex(
+            Exception,
+            r"thread lead 2(\.0)? mm is written K0\.0787: .* 4 decimals \(inch\): the nearest is 1\.99898 mm",
+        ):
+            text(plan, inch)
         # Without a declared threading code the post refuses.
         with self.assertRaisesRegex(Exception, "thread_synchronized"):
             text(
@@ -745,7 +758,8 @@ class TurningTest(unittest.TestCase):
         # Inch output: surface speed in ft/min, feed per rev in inches. A
         # metric feed (0.15 mm = F0.0059 in) is off by more than the feed
         # tolerance at full speed: refused; inch feeds are written exactly.
-        with self.assertRaisesRegex(Exception, "F0.0059"):
+        # The refusal names the nearest feed the control writes (#469).
+        with self.assertRaisesRegex(Exception, r"F0\.0059: .*the nearest is 0\.14986 mm"):
             text(plan, machine(linuxcnc, output_units="inch", decimals=4))
         inch = job(
             feed_per_rev=True,
@@ -1040,7 +1054,9 @@ class TurningTest(unittest.TestCase):
         self.assertTrue(off[0].startswith("G1 G40 X"), off)
 
     def test_refusals(self):
-        with self.assertRaisesRegex(Exception, "into the part"):
+        # A back taper the insert cannot follow: bridged since #458, so on
+        # the uncut bar the finish ends in stock and its exit is refused.
+        with self.assertRaisesRegex(Exception, "depth of cut reaches the insert's back"):
             job(
                 profile=((0, 0, 0), (15, 0, 0), (15, -10, 0), (10, -13, 0), (10, -40, 0)),
                 operations=(camlib.TurnFinish("finish", "cnmg", feed_mm_rev=0.1, rpm=1200),),
@@ -1052,6 +1068,56 @@ class TurningTest(unittest.TestCase):
         ).plan()
         with self.assertRaisesRegex(Exception, "unknown tool"):
             job(operations=(camlib.TurnFace("face", "nope", 0, feed_mm_rev=0.15, rpm=1000),)).plan()
+
+
+def grooved_barrel():
+    """A barrel tapered toward the chuck (r 14 at z 0 to r 11 at z -75)
+    with a round groove: a circle of radius 1 about r 13, z -35 cut out of
+    it (#458)."""
+    # Where r = 14 + 0.04 z meets the circle: w = z + 35 solves
+    # w^2 + (0.04 w - 0.4)^2 = 1.
+    a, b, c = 1 + 0.04**2, -2 * 0.04 * 0.4, 0.4**2 - 1
+    root = math.sqrt(b * b - 4 * a * c)
+    front, back = -35 + (-b + root) / (2 * a), -35 + (-b - root) / (2 * a)
+
+    def r(z):
+        return 14 + 0.04 * z
+
+    def angle(z):
+        return math.atan2(r(z) - 13, z + 35)
+
+    sweep = angle(back) - angle(front)
+    return ((0, 0, 0), (14, 0, 0), (r(front), front, math.tan(sweep / 4)), (r(back), back, 0), (11, -75, 0))
+
+
+class LeftForAnotherToolTest(unittest.TestCase):
+    def test_a_groove_the_insert_cannot_follow_is_left_for_another_tool(self):
+        # A CCMT 09T304 on a 95 degree (SCLCR) holder trails its nose at 5
+        # degrees: it cannot follow the groove down. The finish bridges it
+        # and reports the groove as left for another tool, not for another
+        # chucking (#458); the rough leaves what lies behind it the same way.
+        profile = grooved_barrel()
+        insert = camlib.TurningInsert.iso(
+            included_angle_deg=80, approach_angle_deg=95, edge_length_mm=9.7, nose_radius_mm=0.4
+        )
+        cutter = tool("ccmt", insert, nose_radius_mm=0.4, width_mm=16, length_mm=100)
+        plan = job(
+            stock=camlib.TurnStockSpec(-92, 2, 15),
+            profile=profile,
+            chuck_z_mm=-82,
+            tools=(camlib.TurnToolSetting(cutter, 1, 1),),
+            operations=(
+                camlib.TurnFace("face", "ccmt", 0, feed_mm_rev=0.15, rpm=1000),
+                camlib.TurnRough("rough", "ccmt", feed_mm_rev=0.25, rpm=1000),
+                camlib.TurnFinish("finish", "ccmt", feed_mm_rev=0.1, rpm=1200),
+            ),
+        ).plan()
+        reports = {r["id"]: r for r in plan.reports}
+        self.assertNotIn("left_for_another_setup_z_mm", reports["finish"])
+        [[lo, hi]] = reports["finish"]["left_for_another_tool_z_mm"]
+        self.assertAlmostEqual(hi, profile[2][1], places=9)
+        self.assertTrue(profile[3][1] - 1 < lo < hi, (lo, hi))
+        self.assertNotIn("left_for_another_tool_z_mm", reports["face"])
 
 
 if __name__ == "__main__":

@@ -242,7 +242,14 @@ work refuses the move, independent of optional verification settings.
 
 - **Per move** (`src/stream_verification.rs`, records of kind 8): scene bodies
   (fixtures, protected parts as prisms), stock contact (rapids and links must not
-  touch stock), machine limits. On tri-dexel stock, contact the height view
+  touch stock), machine limits. A prism body is proven by bisecting the move
+  with the footprint's 1-Lipschitz clearance at each piece's midpoint, and
+  each piece is also bounded by its distance to every boundary segment
+  (`src/planar/segment_distance.rs`, #451: end distances, the normal pairs
+  and crossings of lines and arcs, rounding only lowering the bound), so a
+  move a constant small margin from the boundary (a kerf path beside its
+  part) is decided at once instead of in pieces of twice that margin. On
+  tri-dexel stock, contact the height view
   leaves uncertain is clear when one ray grid proves the swept assembly misses
   possible material (`DexelStock::proves_clear`); violations come from the
   height view's certain material.

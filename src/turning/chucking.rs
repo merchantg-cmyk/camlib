@@ -237,7 +237,7 @@ pub(super) fn window(
 }
 
 /// The point of the segment p-q at u = `at` (which lies between their u).
-fn cut(p: [f64; 2], q: [f64; 2], at: f64) -> [f64; 2] {
+pub(super) fn cut(p: [f64; 2], q: [f64; 2], at: f64) -> [f64; 2] {
     [at, p[1] + (at - p[0]) / (q[0] - p[0]) * (q[1] - p[1])]
 }
 
@@ -266,6 +266,86 @@ pub(super) fn clip(points: &[[f64; 2]], lo: f64, hi: f64) -> Vec<Vec<[f64; 2]>> 
         }
     }
     pieces
+}
+
+/// Behind a rise no roughing pass gets over (#447, #450): the stretch of
+/// a roughing window `[lo, hi]` behind the rise's highest point `peak`
+/// that no pass reaches down to the nose-centre path `points`.
+///
+/// Passes at or below `peak` stop where they meet the rise (type I: "stopped
+/// before it intersects the programmed tool path", Haas Lathe Programming
+/// Manual, Haas Factory Outlet, rev. 12/2024, "G71 O.D./I.D. Stock Removal
+/// Cycle", Type I details, p. 32) and do not go on over it (a wall on its
+/// far side, see `ops::behind_stop`); passes above it run over it. So the
+/// material over the path behind it, as far as the path stays at or below
+/// the peak, is left for another operation or chucking, like the profile
+/// outside the window.
+///
+/// Returned: behind the peak (or `hi`, behind it) toward the chuck, as far
+/// as the path stays within `tol` of the peak or below it, the stretches
+/// where the path lies lower than the peak by more than `tol`, within the
+/// part's z range `[z_lo, z_hi]`. Where the path runs on at the peak's own
+/// level (a diameter in front of a step down), the passes that ran at
+/// that level turned it, and it is not left (#468: the whole stretch was
+/// once returned). The tolerance: the planner's chain round an arc (its
+/// chords' corners) stands up to a fraction of it outside the arc, so the
+/// chain round a corner the peak lies on is as high as the peak within it.
+pub(super) fn behind_peak(
+    points: &[[f64; 2]],
+    [lo, hi]: [f64; 2],
+    peak: [f64; 2],
+    tol: f64,
+    [z_lo, z_hi]: [f64; 2],
+) -> Vec<[f64; 2]> {
+    let (level, floor) = (peak[1] + tol, peak[1] - tol);
+    let Some(piece) = clip(points, lo, hi.min(peak[0])).into_iter().next() else {
+        return vec![];
+    };
+    if piece[0][1] > level {
+        return vec![];
+    }
+    // Where the segment from p to q crosses radius v.
+    let cross =
+        |p: [f64; 2], q: [f64; 2], v: f64| p[0] + (v - p[1]) / (q[1] - p[1]) * (q[0] - p[0]);
+    let mut out: Vec<[f64; 2]> = vec![];
+    // Where the stretch below the peak the walk is in began.
+    let mut below = (piece[0][1] < floor).then_some(piece[0][0]);
+    let mut end = piece[piece.len() - 1][0];
+    for w in piece.windows(2) {
+        let (p, q) = (w[0], w[1]);
+        if p[1] >= floor && q[1] < floor {
+            below = Some(cross(p, q, floor));
+        } else if p[1] < floor
+            && q[1] >= floor
+            && let Some(from) = below.take()
+        {
+            out.push([cross(p, q, floor), from]);
+        }
+        if q[1] > level {
+            end = p[0];
+            break;
+        }
+    }
+    if let Some(from) = below {
+        out.push([end, from]);
+    }
+    out.into_iter()
+        .map(|r| [r[0].max(z_lo), r[1].min(z_hi)])
+        .filter(|r| r[1] - r[0] > SLIVER)
+        .collect()
+}
+
+/// z ranges, ascending, with those that overlap or meet joined.
+pub(super) fn joined(mut ranges: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    ranges.sort_by(|x, y| x[0].total_cmp(&y[0]));
+    let mut out: Vec<[f64; 2]> = vec![];
+    for r in ranges {
+        match out.last_mut() {
+            Some(last) if r[0] <= last[1] + SLIVER => last[1] = last[1].max(r[1]),
+            _ => out.push(r),
+        }
+    }
+    out
 }
 
 /// One move of a finishing path: a line to a point, or an arc (about `c`

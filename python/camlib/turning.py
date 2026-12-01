@@ -1167,7 +1167,21 @@ class TurnRough:
     is reached and retracts ``retract_mm`` at 45 degrees. Every diameter of
     the profile gets a pass at its own level, which ends where the profile
     leaves the diameter (a shoulder, or the start of a taper or fillet); a
-    taper is left in steps for the finishing pass.
+    taper is left in steps for the finishing pass. Behind a front larger
+    than what follows (a barrel tapered toward the chuck), a pass stopped by
+    the front goes on at feed along the profile, over the front and down to
+    its level, then along it (G71 type II), where the insert can follow the
+    front down (its trailing side: 180 degrees less the approach and
+    included angles). A steeper far side, a wall facing the chuck (behind a
+    collar) among others, is not gone over: what lies behind it is left.
+    A dip the insert cannot follow down (a groove in a taper) is bridged at
+    the insert's limit, as ``TurnFinish`` bridges it, and the pass goes on
+    down the profile behind it; only the dip is left and reported in
+    ``left_for_another_tool_z_mm``. A pass whose bridged path any move
+    check would refuse is planned without the bridge, as before (#466).
+    A feature the nose (with the allowance) cannot enter, as a groove
+    narrower than it or a step lower than it, is passed over and reported
+    there too (#467).
 
     ``z_from_mm``, ``z_to_mm``: the stretch of the profile this operation
     turns (its nose centre works between them; either may be left out). The
@@ -1175,9 +1189,14 @@ class TurnRough:
     of a ``z_from_mm`` inside the stock, reached by a rapid down to their
     level: where the stock in front of ``z_from_mm`` is not turned down
     below a pass, the operation is refused before any move, naming that
-    stock and the fix (rough the stretch in front first). The rest of the
-    profile is left for another operation or chucking, and the operation's
-    report lists it (``left_for_another_setup_z_mm``)."""
+    stock and the fix (rough the stretch in front first). A pass stops where
+    the profile, in front of ``z_from_mm`` too, blocks it, and one blocked
+    before it enters the window is not cut. The rest of the profile is left
+    for another operation or chucking, and the operation's report lists it
+    (``left_for_another_setup_z_mm``). Behind a front no pass goes over, the
+    window's profile below that front is left for another tool (a sharper
+    insert or a grooving tool), listed apart in
+    ``left_for_another_tool_z_mm``."""
 
     id: str
     tool: str
@@ -1384,6 +1403,17 @@ class TurnFinish:
     radially at it, and it leaves radially at ``z_to_mm``. The rest of the
     profile is left for another operation or chucking, and the operation's
     report lists it (``left_for_another_setup_z_mm``).
+
+    Where the insert cannot follow the path (a groove, an undercut, a wall
+    facing the chuck: the profile falls toward the chuck more steeply than
+    the insert trails its nose, or rises more steeply than it leads), the
+    nose centre bridges it on straight lines at the steepest angles the
+    insert follows, never below the path, and the profile under each bridge
+    is left for another tool: the report lists it in
+    ``left_for_another_tool_z_mm``. A path the insert follows wholly is
+    planned as it always was. A feature the nose cannot enter (a groove
+    narrower than it, a step lower than it, a fillet tighter than it) is
+    passed over and reported there too (#467).
 
     The exit is a feed along X, then the rapid: one ``clearance_mm`` off the
     last diameter, or, where the path ends against stock still standing (a

@@ -3,7 +3,10 @@
 use crate::tool::ToolAssembly;
 use crate::{
     motion::{Motion, PreparedCurve, Vec3, WorkFrame},
-    planar::{Boundary, ConstructionOptions, PlanarRegion, PreparedRegion},
+    planar::{
+        Boundary, ConstructionOptions, PlanarRegion, PreparedRegion,
+        segment_distance::{Piece, lower_distance},
+    },
     stock::CancelSignal,
     tool::{CutterShape, PreparedAssembly, valid_id},
 };
@@ -306,6 +309,8 @@ struct Body {
     guard: f64,
     outer_circle: Option<([f64; 2], f64)>,
     hole_disks: Vec<([f64; 2], f64)>,
+    /// The footprint's boundary segments with their boxes (#451).
+    pieces: Vec<(Piece, [[f64; 2]; 2])>,
 }
 /// A protected region checked part by part: one prepared scene per
 /// component (a solid prism of it), each with conservative XY bounds. A
@@ -321,6 +326,8 @@ pub struct ComponentScenes {
 /// (if any) and the work spent.
 pub struct ComponentCheck {
     pub unclear: Option<Report>,
+    /// The index in the region of the component `unclear` is about.
+    pub component: Option<usize>,
     pub nodes: u64,
     pub boundary_tests: u64,
 }
@@ -402,6 +409,7 @@ impl ComponentScenes {
         let bounds = motion.curve.prepare(1e-6)?.bounds();
         let mut out = ComponentCheck {
             unclear: None,
+            component: None,
             nodes: 0,
             boundary_tests: 0,
         };
@@ -417,6 +425,7 @@ impl ComponentScenes {
             out.boundary_tests += check.stats.boundary_tests;
             if check.status != Status::Clear {
                 out.unclear = Some(check);
+                out.component = Some(i);
                 break;
             }
         }
@@ -645,7 +654,13 @@ impl Scene {
             } else {
                 Vec::new()
             };
+            let pieces = region
+                .boundary_pieces()
+                .into_iter()
+                .map(|p| (p, p.bounds()))
+                .collect();
             bodies.push(Body {
+                pieces,
                 definition: body.clone(),
                 region,
                 segments: summary.segments as u64,
@@ -1044,6 +1059,15 @@ impl<C: CancelSignal> Work<'_, C> {
         self.stats.boundary_tests += boundary;
         Ok(true)
     }
+    /// Boundary tests beyond a node's own, when the budget has them (else
+    /// they are not made, and nothing is decided by them).
+    fn charge_tests(&mut self, boundary: u64) -> bool {
+        if self.stats.boundary_tests + boundary > self.options.max_boundary_tests {
+            return false;
+        }
+        self.stats.boundary_tests += boundary;
+        true
+    }
 }
 
 pub(crate) fn path_error(motion: &Motion, tolerance: f64) -> f64 {
@@ -1088,6 +1112,45 @@ pub(crate) fn path_error(motion: &Motion, tolerance: f64) -> f64 {
     mismatch + tolerance + 256. * f64::EPSILON * (scale + angular)
 }
 
+/// The XY projection of a motion's interval as a line or arc piece: a line,
+/// or an arc or helix in the XY plane (None for other planes).
+fn axis_piece(motion: &Motion, path: &PreparedCurve, span: [f64; 2]) -> Option<Piece> {
+    Some(match AxisSpan::new(motion, path, span)? {
+        AxisSpan::Line {
+            start,
+            unit,
+            length,
+        } => Piece::Line {
+            a: start,
+            b: [start[0] + length * unit[0], start[1] + length * unit[1]],
+        },
+        AxisSpan::Circle {
+            center,
+            radius,
+            angle,
+            sweep,
+            width,
+            ..
+        } => Piece::arc(center, radius, angle, width.copysign(sweep)),
+    })
+}
+
+/// Whether every boundary segment of the body is proven farther than
+/// `distance` from `piece` (the region's numerical guard on top).
+fn piece_clear(body: &Body, piece: &Piece, distance: f64) -> bool {
+    let g = body.region.numerical_guard_mm();
+    let limit = distance + g;
+    let [lo, hi] = piece.bounds();
+    body.pieces.iter().all(|(q, [qlo, qhi])| {
+        // Boxes farther apart than the limit along an axis.
+        qlo[0] > hi[0] + limit
+            || lo[0] > qhi[0] + limit
+            || qlo[1] > hi[1] + limit
+            || lo[1] > qhi[1] + limit
+            || lower_distance(piece, q, g) > limit
+    })
+}
+
 fn check_body<C: CancelSignal>(
     body: &Body,
     part: &Part,
@@ -1116,7 +1179,7 @@ fn check_body<C: CancelSignal>(
     while let Some((a, z, depth)) = stack.pop() {
         work.stats.max_stack_nodes = work.stats.max_stack_nodes.max(stack.len() + 1);
         if !work.charge(body.segments)? {
-            uncertain.get_or_insert([a, z]);
+            uncertain.get_or_insert(([a, z], true));
             break;
         }
         // Independent whole-curve extrema avoid speed-based subdivision for a
@@ -1172,6 +1235,24 @@ fn check_body<C: CancelSignal>(
         let query = body.region.query([p[0], p[1]])?;
         let d = query.signed_clearance_mm.ok_or("empty verification body")?;
         if d + radius + reach + body.guard < 0. {
+            work.stats.pruned_intervals += 1;
+            continue;
+        }
+        // The whole piece at once (#451): outside the footprint at its
+        // midpoint and farther than the part's radius (with every error)
+        // from each boundary segment, it is outside along its length, so the
+        // part misses the footprint over the interval. A path a small margin
+        // from the boundary over a long stretch (a kerf path, a lead
+        // tangent into it) is decided so without bisecting it to that
+        // margin. Tried only where it can succeed: the midpoint's own
+        // clearance bounds the piece's.
+        let need = radius + error + body.guard;
+        if d < 0.
+            && -d > need
+            && let Some(piece) = axis_piece(motion, path, [a, z])
+            && work.charge_tests(body.segments)
+            && piece_clear(body, &piece, need)
+        {
             work.stats.pruned_intervals += 1;
             continue;
         }
@@ -1241,13 +1322,14 @@ fn check_body<C: CancelSignal>(
             }
         }
         if depth == 48 || path.length_mm() * (z - a) <= work.options.spatial_resolution_mm {
-            uncertain.get_or_insert([a, z]);
+            // Undecided at the resolution; the search goes on for a witness.
+            uncertain.get_or_insert(([a, z], false));
         } else {
             stack.push((t, z, depth + 1));
             stack.push((a, t, depth + 1));
         }
     }
-    Ok(uncertain.map(|span| Finding {
+    Ok(uncertain.map(|(span, exhausted)| Finding {
         status: Status::Uncertain,
         kind: if b.role == BodyRole::Fixture {
             FindingKind::FixtureContact
@@ -1259,7 +1341,10 @@ fn check_body<C: CancelSignal>(
         holder_section: part.holder,
         fraction_interval: span,
         witness: None,
-        detail: if work.stats.budget_exhausted {
+        // The first undecided interval's own reason: one left at the
+        // resolution stays so when the search for a witness then runs out
+        // of work.
+        detail: if exhausted {
             "Work budget exhausted; interval remains unchecked"
         } else {
             "Contact/uncertainty remains within resolution; cannot establish separation"

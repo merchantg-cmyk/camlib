@@ -755,8 +755,15 @@ pub struct ParallelPlan {
     /// move (the depth the pass actually cuts, not the stock top over the
     /// floor; issues #88, #161).
     move_depth: Option<crate::reach::MoveDepth>,
+    /// How the run splits the straight-up lift after each row (#441).
+    lift_split: Option<crate::lift::Lifts>,
 }
 impl ParallelPlan {
+    /// Split the straight-up lift after each row where the stock beside the
+    /// tool ends (#441, `OperationPlan::split_lifts`).
+    pub(crate) fn split_lifts(&mut self, lifts: crate::lift::Lifts) {
+        self.lift_split = Some(lifts);
+    }
     pub fn prepare_with_stock(
         op: ParallelOperation,
         tool: &ToolAssembly,
@@ -1192,6 +1199,7 @@ impl ParallelPlan {
         if let FinishPattern::Pencil {
             min_angle_deg,
             sample_mm,
+            rest_stepover_mm,
         } = op.pattern
         {
             // Default: a quarter radius, and fine enough that chords sag
@@ -1209,6 +1217,17 @@ impl ParallelPlan {
                         spacing.is_finite() && spacing > guard && spacing <= radius,
                         format!(
                             "sample_mm {spacing} must be positive and at most the tool radius {radius}"
+                        ),
+                    ),
+                    (
+                        rest_stepover_mm.is_none_or(|step| {
+                            step.is_finite()
+                                && step > guard
+                                && step <= radius
+                                && op.rest_threshold_mm.is_some()
+                        }),
+                        format!(
+                            "rest_stepover_mm needs rest_threshold_mm and a positive spacing at most the tool radius {radius}"
                         ),
                     ),
                 ],
@@ -1235,6 +1254,22 @@ impl ParallelPlan {
                     >= radius
             })
             .collect();
+            if let Some(step) = rest_stepover_mm {
+                let points: u128 = passes.iter().map(|crease| crease.len() as u128).sum();
+                crate::resources::check_memory(3 * points * 16, "pencil crease and flank guides")?;
+                let mut flanks = Vec::new();
+                for crease in &passes {
+                    if cancel.is_cancelled() {
+                        return Err("pencil flank planning cancelled".into());
+                    }
+                    for offset in [step, -step] {
+                        if let Some(guide) = pencil::flank(crease, offset) {
+                            flanks.push(guide);
+                        }
+                    }
+                }
+                passes.extend(flanks);
+            }
         }
         let rest = match op.rest_threshold_mm {
             None => None,
@@ -1448,6 +1483,7 @@ impl ParallelPlan {
                 .map(|l| crate::limits::PreparedLimits::new(l, radius, op.tolerance_mm))
                 .transpose()?,
             prepared_segment: None,
+            lift_split: None,
             phase: Phase::Lift,
             next_id: first_id,
             expected_generation: None,
@@ -2678,16 +2714,17 @@ impl ParallelPlan {
                     result
                 }
                 Phase::Retract => {
-                    // Feed only up to the feed height (never downward).
-                    let r = self.emit(
-                        [
-                            self.position[0],
-                            self.position[1],
-                            self.heights.feed.max(self.position[2]),
-                        ],
-                        MoveKind::Retract,
-                    )?;
-                    self.phase = Phase::Rise;
+                    // Feed only up to the feed height (never downward), and
+                    // only through the stock beside the tool: the rest of
+                    // the way is its own retract (#441).
+                    let feed = self.heights.feed.max(self.position[2]);
+                    let top =
+                        crate::lift::feed_to(self.lift_split.as_ref(), stock, self.position, feed);
+                    let r =
+                        self.emit([self.position[0], self.position[1], top], MoveKind::Retract)?;
+                    if top == feed {
+                        self.phase = Phase::Rise;
+                    }
                     r
                 }
                 Phase::Rise => {

@@ -49,10 +49,14 @@ wall loop or of an adaptive wall pass. The cutter stops short of the wall, so
 the cells along it keep the wall's height. A check without the cut history
 reads only those bounds: the machine check of an independent-axis rapid (G0
 with each axis on its own) could not decide such a lift, and the program
-could not be released. The tool then leaves straight up at feed to
-`feed_z_mm` and rapids from there. The stock-contact check, when configured,
-verifies each rapid again. `Setup(rapid_retracts=False)` keeps every retract
-at feed.
+could not be released. The operation then splits the lift (#441): it feeds
+until the tool's lowest point is at the highest whole-cell stock bound within
+reach of any part of the tool (holder included), and lifts from there to
+`feed_z_mm` as a second retract. That one starts above every cell within
+reach, so it becomes a rapid, and the machine check decides it. Where the
+stock within reach stands at or above `feed_z_mm`, the whole lift stays at
+feed. The stock-contact check, when configured, verifies each rapid again.
+`Setup(rapid_retracts=False)` keeps every retract at feed, in one move.
 
 ## Machining limits: avoid areas and containment
 
@@ -2103,6 +2107,14 @@ rolls, are not creases. Creases are located by bisection to `path_error_mm`,
 linked into polylines, and cut like `Project` paths (every chord lifted and
 checked). Creases shorter than the tool radius are skipped.
 
+With `rest_threshold_mm`, an optional `rest_stepover_mm` adds a guide on
+either side of each crease. The spacing must be positive and at most the
+ball radius. Only spans that reach committed remaining stock pass the
+existing rest filter, and every flank follows the same entry, surface and
+clearance checks as the centre pass. This can remove material across a
+wider fillet after a larger ball. The material checker still determines
+remaining stock.
+
 ### Rest finishing
 
 `Parallel`, `Spiral`, `Radial`, `Project`, `Pencil`, `Scallop` and `Geodesic` take
@@ -2143,6 +2155,15 @@ top_z_mm=, bottom_z_mm=, stepdown_mm=, stepover_mm=, threshold_deg=45,
 overlap_deg=5, shallow="parallel")` returns the two operations of the usual
 steep-and-shallow strategy: waterline above `threshold_deg − overlap_deg` and
 parallel (or spiral, with `center_mm`) below `threshold_deg + overlap_deg`.
+
+With a ball-end tool assembly and parallel passes, opt into shared spacing
+with `transition_scallop_mm=`. This caps the authored waterline stepdown and
+parallel stepover using the same ball sagitta. Waterline still adds its usual
+slope sublevels and parallel uses slope-aware spacing. The value must be
+positive and less than the radius. It is a spacing input. Actual cusp height
+also depends on the surface curvature, the handoff between the two sets of
+passes and the material left by the posted program. The authored overlap
+remains in effect. Check the posted result before tightening it.
 
 ## Waterline finishing: `Waterline`
 
@@ -2452,6 +2473,17 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   toward the scrap, on the left of travel; G42 with `reverse=True`), turned on
   over the straight lead-in and off over the straight lead-out, so the
   operator can trim the kerf at the controller.
+- **Kerf proof**: every kerf path, lead, link and pierce point is proven
+  clear of every part (a cylinder the kerf wide, the pierce clearance for a
+  pierce) before any motion is planned. A kerf path runs only half of
+  `boundary_tolerance_mm` from its part along its whole length, and a lead
+  ends tangent to it, so each piece of a move is decided by its distance to
+  every boundary segment of the part at once, not only by bisecting it to
+  that margin (#451): a full sheet of parts with many holes is decided. What
+  is not proven clear is refused, naming the part and loop, the move
+  (lead-in, lead-out, kerf path or pierce point), the part it meets and
+  where, what the proof found (a cut into it, a pass too close to separate,
+  or no decision within its work budget) and what to change.
 - **Controller kerf** (`compensation="control"`, #384): for controllers that
   apply the whole kerf themselves (plasma tables whose nesting software is
   set to "in control"). The program carries the part side of the kerf path,
@@ -3197,7 +3229,8 @@ roughing setup its allowance.
 
 - `TurnFace(z_mm, stepdown_mm)`: passes across the axis down to `z_mm`.
 - `TurnRough(depth_of_cut_mm, allowance_mm, retract_mm)`: axial passes (G71
-  type I), each ending where the part plus allowance is reached, retracting
+  type I; type II behind a larger front, below), each ending where the part
+  plus allowance is reached, retracting
   at 45 degrees. Besides the depth-of-cut steps there is a pass at every
   diameter of the profile, so each one is left at the allowance (never up
   to a depth of cut more). A diameter's own pass runs along it and ends
@@ -3209,6 +3242,66 @@ roughing setup its allowance.
   allowances": Haas lathe, "G71 O.D./I.D. Stock Removal Cycle", Type I
   details, in Haas Lathe Programming Manual, Haas Factory Outlet, rev.
   12/2024, p. 32); `TurnFinish` takes the steps off.
+
+  Behind a front larger than what follows (a barrel tapered toward the
+  chuck, a hollow or a falling taper behind a collar), a pass stopped by
+  the front goes on as a stock removal cycle of type II does ("after each
+  pass along the Z axis, the tool will follow the path defined by PQ": the
+  same manual, Type II, p. 32): at feed along the part plus allowance and
+  the nose radius, over the front and down its far side to the pass's
+  level, then along that level toward the chuck until the profile rises
+  above it again (over which it goes the same way) or the operation's end.
+  It then retracts at 45 degrees and goes out to the safe radius before
+  returning to where the passes start. No rapid enters the material behind
+  the front, and each pass removes at most a depth of cut there: the stretch
+  above the previous pass was taken by that pass's own way down. Passes that
+  meet no such front (a profile that does not get smaller toward the chuck)
+  are planned exactly as before.
+
+  How steeply the tool follows the profile down comes from its insert as
+  declared (its outline and body on the centre plane): the side trailing
+  the nose must stay above the part (an ISO insert's trailing edge, at 180
+  degrees less the approach and included angles: 5 degrees for an 80 degree
+  insert on a 95 degree holder, 52 for a 35 degree one on 93); rising, the
+  side leading it. A pass goes over a front only where the tool can follow
+  all of it down to the pass. Where the far side is steeper (a chamfer or
+  a thread relief falling toward the chuck faster than the insert trails,
+  and always a wall facing the chuck, as behind a collar), no pass goes
+  over it: planning one would cut into the part. The passes stop at the
+  front as type I passes do, and what lies behind it below the front's top
+  is left, for a sharper insert (a finishing pass with a 35 degree one, a
+  second rough), a groove or the part's other chucking. It is reported in
+  `left_for_another_tool_z_mm` (#458), not with the profile outside the
+  operation's stretch: another chucking does not reach a groove either.
+
+  A dip on the way down that the insert cannot follow (a round or narrow
+  groove in a taper behind the front) does not stop the pass (#463). Its
+  steep wall is bridged as `TurnFinish` bridges it: from where the path
+  starts falling too steeply, along the line falling at the insert's limit
+  to where the dip's far wall comes back up to that line (and, mirrored,
+  for a far wall rising more steeply than the leading side allows). The
+  pass follows that bridge and goes on down the profile behind the dip, so
+  only the dip is left; the profile under the bridge is reported in
+  `left_for_another_tool_z_mm`, for a grooving tool. A bridge is made only
+  over a dip: where the line comes down on a stretch that does not rise
+  (a step down to a smaller diameter, a steep taper ending on one) or on
+  nothing, the steep stretch is a descent the insert cannot follow, and
+  the pass stops at the front as above. A pass is planned along a bridge
+  only when the plain path stops it; every other pass is planned as before.
+  And only when every one of its moves passes the move checks (#466): a
+  pass along a bridge that the checks would refuse anywhere (behind a
+  front-facing shoulder, the insert's body under its trailing side can
+  meet the stock its own descent at the insert's limit left) is planned on
+  the plain path instead, exactly as before #463, and what lies behind the
+  rise it stops at is reported in `left_for_another_tool_z_mm`.
+  The passes start from the stock in hand over the stretch, not from the
+  bar it was cut from, and a pass that would leave the stock as it is (one
+  stopped in front of the faced end, or over what an earlier operation
+  turned down) is not made (#468). Behind a rise no pass gets over, the
+  report lists the stretches where the profile lies below the rise's top,
+  each from the profile's corner where it falls to the one where it is
+  back; a diameter running on at the top's own level is turned by the
+  passes at that level and is not listed.
 - `TurnGroove(z_from_mm, z_to_mm, bottom_radius_mm, peck_mm=None,
   overlap_mm=0.2)`: plunges of a `GrooveInsert` tool across a groove that is
   in the profile (internal grooves with a `side="inner"` tool: in the
@@ -3216,7 +3309,16 @@ roughing setup its allowance.
   along the axis); `TurnPartOff(z_mm)`: the blade's +z side at the part's back
   face, plunged to the axis (the blade must be deeper than the stock radius;
   the holder is checked). A rapid back out along the plunge it just made is
-  clear by construction.
+  clear by construction. A full-radius blade (`GrooveInsert` exactly two
+  nose radii wide, its front one round edge) is a blade like any other: a
+  round groove of its radius, `z_from_mm`..`z_to_mm` the arc's centre ±
+  that radius and `bottom_radius_mm` its lowest radius, is one plunge with
+  the nose on the arc. Its moves are lines, as every blade's are.
+  Each plunge (grooving and parting off) feeds from one `clearance_mm` over
+  the stock in hand under the blade, where a rapid down to there from over
+  the bar passes every rapid's checks (otherwise from over the bar, as
+  before), and its pecks count from that stock: none is fed in air above a
+  diameter an earlier operation turned (#468).
 - `TurnThread(z_start_mm, z_end_mm, major_radius_mm, pitch_mm, depth_mm,
   passes=6, infeed_angle_deg=29.5, spring_passes=1)`: single-point threading
   with a `ThreadInsert` tool, spindle-synchronized passes of constant chip
@@ -3236,11 +3338,15 @@ roughing setup its allowance.
   r_out, bottom_z),))`, within the flat front face; below the face the blade
   is checked to stay inside it. The stock records the ring as removed
   (`state.stock()["rings"]`; its radius bounds still count it as possible
-  material, which keeps other tools' checks conservative).
+  material, which keeps other tools' checks conservative). Each plunge
+  feeds from one `clearance_mm` in front of the face in hand under the
+  blade (the bar's end may have been faced off), and its pecks count from
+  that face (#468).
 - `TurnDrill(depth_z_mm, peck_mm=None)`: a `DrillInsert(diameter_mm,
   point_angle_deg, flute_length_mm)` tool on the axis, its tip to
   `depth_z_mm`, in full-retract pecks if set (back in to just above the last
-  depth). The point and body stay inside the `bore`, the holder clear of the
+  depth; the first peck counts from the face in hand on the axis, #468).
+  The point and body stay inside the `bore`, the holder clear of the
   stock; the stock's hole (inner bounds, cone at the bottom) is updated.
 - `TurnBoreRough(z_end_mm, depth_of_cut_mm=1.5, allowance_mm=0.2,
   retract_mm=0.5)`: inside roughing with a boring tool: axial passes opening
@@ -3258,9 +3364,36 @@ roughing setup its allowance.
   center a nose radius (plus allowance) outside it: rounded at convex
   corners, trimmed at concave ones. Tangent offset segments share one
   represented endpoint, so rounding at their join does not introduce a tiny
-  connecting move (#242). A feature too small for the nose is
-  refused (a concave arc no larger than the nose radius plus allowance
-  included). Arcs of that path are planned as arcs and posted as one G2/G3
+  connecting move (#242). A feature too small for the nose (a step lower
+  than the nose radius plus allowance, a groove narrower than twice it, a
+  fillet tighter than it) is passed over (#467): the nose center keeps to
+  the boundary of where it can be (the same offsets and corner arcs, cut
+  where they cross), and the stretch of the profile between the two points
+  the nose touches on either side of the feature is reported in
+  `left_for_another_tool_z_mm`. `TurnRough`, `TurnBoreRough` and
+  `TurnBoreFinish` take the same path and report the same stretch. Only a
+  profile whose own ends have no room for the nose is refused. Where the
+  insert cannot follow that path (#458), it is
+  bridged: where the path falls toward the chuck more steeply than the
+  insert trails its nose (180 degrees less the approach and included
+  angles for an ISO insert: 5 degrees for an 80 degree insert on a 95
+  degree holder, 32 for a 55 degree one on 93), or rises more steeply than
+  it leads, the nose centre leaves it along the line at that steepest
+  angle, from where the path first becomes too steep, and comes down on
+  it again where the path meets that line (the falling line from in front
+  and the rising one from behind meeting where they cross). The angles
+  are those `TurnRough` goes over a front with, derived from the insert
+  and its body as the move checks model them: across such a line the nose
+  is the insert's lowest point, so a nose centre on or above every such
+  line drawn from the path keeps the whole insert out of the part. The
+  bridge never passes below the path, and every move is still checked,
+  with no tolerance relaxed. A groove, an undercut or a wall facing the
+  chuck under a bridge is left: the report lists the profile's z ranges
+  under the bridges in `left_for_another_tool_z_mm` (ascending, joined),
+  for a sharper insert or a grooving tool; another chucking would not
+  reach them either, so they are not in `left_for_another_setup_z_mm`.
+  A path the insert follows wholly is planned exactly as before.
+  Arcs of that path are planned as arcs and posted as one G2/G3
   block each (G18): the profile's own arcs, offset by the nose radius (a
   fillet of radius R is followed at R - nose radius, a ball end or convex
   radius at R + nose radius), and the nose rolling round each sharp convex
@@ -3706,8 +3839,9 @@ roughing setup its allowance.
     sizes 12 and 25 each name two diameters and are refused (give an
     outline).
 - Checks on every move: the swept insert body against the part (a
-  tolerance of touching allowed), so a profile the insert's trailing edge
-  cannot follow is refused; drills and boring tools inside the `bore` on both sides of the
+  tolerance of touching allowed), so a move along a profile the insert's
+  trailing edge cannot follow is refused (roughing and finishing plan no
+  such move: they go over or bridge it, and report what they leave); drills and boring tools inside the `bore` on both sides of the
   axis; the holder (outline and bar, swept like the insert, in convex
   pieces when it is not convex) against the part, its bore and the stock
   left after the move; non-cutting insert segments that lead against the
@@ -3993,6 +4127,19 @@ lathe `Setup` with its own program. Four declarations make the pair:
   itself stands in front above the pass (a smaller diameter behind a
   collar), the refusal says so: that stretch is turned from the part's other
   end, or grooved. A `z_to_mm` behind the chuck clearance is refused.
+  Each pass runs from where it starts and stops where the nose-centre path
+  stands above it, the path between `z_from_mm` and that start included: a
+  pass that the profile in front of `z_from_mm` stops before it enters the
+  window removes nothing there, unless it goes on over that profile into
+  the window along it (type II, see `TurnRough`): a barrel tapered toward
+  the chuck is roughed in a window behind its front face that way. Behind a
+  front the tool cannot follow down (a collar's far shoulder at the bound),
+  the window's profile lying below that front is not turned to its
+  allowance; `TurnRough` lists it in `left_for_another_tool_z_mm`, apart
+  from the rest of the profile outside the window, which a bounded
+  operation (either bound, or a grip) lists in
+  `left_for_another_setup_z_mm` (in each, ranges that meet are joined).
+  Turn it from the part's other end, or groove it.
   The bar may be well over the largest diameter (45 mm for a 30 mm collar):
   roughing then leaves a wall at `z_to_mm`, each of its passes leaving it
   at 45 degrees as before, and the finishing pass feeds out along X up
@@ -4056,8 +4203,10 @@ second = camlib.Setup(
 ```
 
 Each setup is posted and released like any lathe setup (`job.post_nc`).
-Without `z_to_mm` the first finish would be refused where the insert's
-trailing edge cannot follow the collar's far shoulder; with it, that
+Without `z_to_mm` the first finish could not follow the collar's far
+shoulder down (the insert's trailing edge cannot): it would bridge it at
+the trailing edge's angle to the chuck clearance and report the profile
+under the bridge in `left_for_another_tool_z_mm` (#458). With it, that
 shoulder is the second chucking's, which turns it as a shoulder facing the
 tool.
 

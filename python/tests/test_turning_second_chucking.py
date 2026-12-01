@@ -285,11 +285,14 @@ class BoundsTest(unittest.TestCase):
     HELD = dict(stock=BAR, profile=A_SIDE, chuck_z_mm=-44, grip=camlib.ChuckGrip(18, 16))
 
     def test_roughing_and_finishing_turn_the_stretch_they_are_given(self):
-        # The whole profile as the target: the finish is refused at the
-        # collar's far shoulder, which the insert's trailing edge cannot
-        # follow.
-        with self.assertRaisesRegex(Exception, "finish: the insert would cut .* into the part"):
-            job(**self.HELD).plan()
+        # The whole profile as the target: the insert's trailing edge cannot
+        # follow the collar's far shoulder down. The finish was refused there
+        # (it cut into the part); since #458 it bridges the shoulder and
+        # reports the profile under the bridge as left for another tool,
+        # apart from what the jaws hold.
+        whole = {r["id"]: r for r in job(**self.HELD).plan().reports}["finish"]
+        self.assertEqual(whole["left_for_another_setup_z_mm"], [[-60, -42]])
+        self.assertEqual(whole["left_for_another_tool_z_mm"], [[-42, -40]])
         # Told to turn as far as that shoulder, the setup plans, and
         # reports the rest as left for another setup.
         plan = job(**self.HELD, operations=turn_to(-40)).plan()

@@ -141,6 +141,30 @@ class ThermalCutTest(unittest.TestCase):
                 lowering=camlib.LoweringOptions(native_arcs=True),
             )
 
+    def test_a_kerf_not_proven_clear_is_refused_in_words(self):
+        # A plate part in the hole of a frame part, 10 mm all round; leads
+        # longer than that reach the other part from every start (#451).
+        frame = Component(
+            Boundary.polygon(((10, 10), (190, 10), (190, 110), (10, 110))),
+            (Boundary.polygon(((30, 30), (170, 30), (170, 90), (30, 90))),),
+        )
+        plate = Component(Boundary.polygon(((40, 40), (160, 40), (160, 80), (40, 80))))
+        refused = job(
+            parts=PlanarRegion("parts", (frame, plate), 0), lead_in=camlib.Lead(15, 3), lead_out=camlib.Lead(15, 3)
+        )
+        with self.assertRaises(SimulationError) as raised:
+            with refused.regenerate() as run:
+                list(run)
+        message = str(raised.exception)
+        self.assertRegex(
+            message,
+            r"thermal cut plasma: part \d (outline|hole 0): the (lead|lead-in|lead-out|pierce point) "
+            r"is not proven clear of part \d: it cuts into it near \(-?[\d.]+, -?[\d.]+\)",
+        )
+        self.assertIn("move the loop's start (lead_placement)", message)
+        for debug in ("Finding", "Some(", "fraction_interval"):
+            self.assertNotIn(debug, message)
+
     def test_setup_limits_reach_thermal_planning(self):
         from dataclasses import replace
         from camlib.simulation import SimulationError

@@ -511,6 +511,63 @@ fn lead_arcs(
         .collect()
 }
 
+/// The refusal of a kerf, lead or pierce point the clearance proof did not
+/// prove clear of a part, in words (#451): which part, where, what the proof
+/// found (a cut into it, a pass too close to separate, or no decision within
+/// its work budget) and what to change.
+fn kerf_refusal(
+    what: &str,
+    motion: &Motion,
+    check: &verification::Report,
+    component: Option<usize>,
+) -> String {
+    let whose = component.map_or("the parts".to_string(), |p| format!("part {p}"));
+    let finding = check.findings.first();
+    let at = finding
+        .and_then(|f| {
+            f.witness.as_ref().map(|w| w.tip_mm).or_else(|| {
+                let mid = (f.fraction_interval[0] + f.fraction_interval[1]) / 2.;
+                motion.curve.prepare(1e-6).ok()?.position(mid).ok()
+            })
+        })
+        .map_or(String::new(), |p| {
+            format!(" near ({:.3}, {:.3})", p[0], p[1])
+        });
+    let change = match what {
+        "lead" | "lead-in" | "lead-out" => {
+            "move the loop's start (lead_placement) or shorten the lead"
+        }
+        "pierce point" => "move the loop's start (lead_placement) or reduce pierce_clearance_mm",
+        "kerf path" => "nest the parts at least a kerf and boundary_tolerance_mm apart",
+        _ => "move it or give it more room",
+    };
+    let budget =
+        check.stats.budget_exhausted && finding.is_none_or(|f| f.detail.starts_with("Work budget"));
+    let found = match finding {
+        Some(f) if f.status == verification::Status::Violation => match &f.witness {
+            Some(w) => format!(
+                "it cuts into it{at}, at least {:.6} mm deep",
+                w.margin_lower_mm
+            ),
+            None => format!("it cuts into it{at}"),
+        },
+        _ if budget => format!(
+            "the proof's work budget ({} boundary tests) ran out{at} before it could decide",
+            check.stats.boundary_tests
+        ),
+        _ => {
+            format!("it passes{at} closer than the boundary tolerance, too close to prove it clear")
+        }
+    };
+    if budget {
+        format!(
+            "the {what} is not proven clear of {whose}: {found}; {change}, or give the part's curved edges as arcs rather than many short lines"
+        )
+    } else {
+        format!("the {what} is not proven clear of {whose}: {found}; {change}")
+    }
+}
+
 /// A flat cylinder tool used only to prove clearance from the parts.
 fn probe_tool(diameter: f64, reach: f64) -> ToolAssembly {
     ToolAssembly {
@@ -808,6 +865,14 @@ impl ThermalCutPlan {
             /// compensation="control": the corners the controller joins.
             joins: Vec<control::Join>,
         }
+        // A loop in refusals: "part 3 hole 2", "part 3 outline".
+        let loop_name = |lp: &Loop| {
+            format!(
+                "part {} {}",
+                lp.part,
+                lp.hole.map_or("outline".into(), |h| format!("hole {h}"))
+            )
+        };
         let mut loops = vec![];
         for p in prepared.loops {
             let mut strokes = p.strokes;
@@ -1185,12 +1250,9 @@ impl ThermalCutPlan {
                 kind: MoveKind::Cut,
                 feed_mm_min: Some(op.feed_mm_min),
             };
-            if let Some(check) = scenes.verify_motion(tool, &motion, cancel)?.unclear {
-                return Err(format!(
-                    "thermal cut {what} is not proven clear of the parts ({:?}); move the lead or shorten it: {:?}",
-                    check.status,
-                    check.findings.first()
-                ));
+            let checked = scenes.verify_motion(tool, &motion, cancel)?;
+            if let Some(check) = &checked.unclear {
+                return Err(kerf_refusal(what, &motion, check, checked.component));
             }
             Ok(())
         };
@@ -1831,7 +1893,7 @@ impl ThermalCutPlan {
                         })
                 });
                 let Some(l) = fallback else {
-                    return Err(error);
+                    return Err(format!("thermal cut {}: {}: {error}", op.id, loop_name(lp)));
                 };
                 diagnostics.push(format!(
                     "part {} hole {:?}: pierced at the hole center (lead {:.3} mm, arc radius {:.3} mm)",
@@ -2285,11 +2347,14 @@ impl ThermalCutPlan {
                     check,
                     if kind == MoveKind::Cut {
                         "kerf path"
+                    } else if k < lead_in_moves {
+                        "lead-in"
                     } else {
-                        "lead"
+                        "lead-out"
                     },
                 )
                 .map_err(|e| {
+                    let e = format!("thermal cut {}: {}: {e}", op.id, loop_name(lp));
                     if kind == MoveKind::Cut && op.corner_loops.is_some() {
                         format!(
                             "{e}. With corner_loops the loops need room beside the parts: nest for this cut (Nest.for_cut keeps it) or reduce overshoot_mm"

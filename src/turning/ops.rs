@@ -335,6 +335,11 @@ pub enum TurnOperation {
     /// Outside roughing in axial passes (G71 type I): each pass at a radius
     /// `depth_of_cut_mm` below the last, from beyond the stock end toward the
     /// chuck until the part (plus `allowance_mm`) is reached, then retract.
+    /// Behind a front larger than what follows (#450, type II), a pass goes
+    /// on at feed along the profile over the front and down to its level,
+    /// then along it, where the insert can follow the front down (where
+    /// not, a wall facing the chuck among others, the pass stops at the
+    /// front and what lies behind is left).
     Rough {
         id: String,
         tool: String,
@@ -719,11 +724,23 @@ pub struct TurnReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_model_hull_error_mm: Option<f64>,
     /// The z ranges of the part's profile a roughing or finishing operation
-    /// did not turn, because the jaws hold the work there or its own bounds
+    /// did not turn because the jaws hold the work there or its own bounds
     /// end before them (#418): left for another operation or chucking, not
-    /// a failure. Reported with a grip or bounds only.
+    /// a failure. Ascending; ranges that meet are joined. Reported with a
+    /// grip or bounds only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left_for_another_setup_z_mm: Vec<[f64; 2]>,
+    /// The z ranges of the part's profile, inside the operation's stretch,
+    /// that a roughing or finishing operation did not turn because its
+    /// insert cannot follow the profile there: a groove, an undercut, a
+    /// wall facing the chuck. For roughing, what lies below a front larger
+    /// than it that no pass goes over (#447, #450); for finishing, the
+    /// profile under a stretch the nose centre bridges at the steepest
+    /// angles the insert follows (#458). Left for a sharper insert or a
+    /// grooving tool (another chucking would not reach it either), not a
+    /// failure. Ascending; ranges that meet are joined.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_for_another_tool_z_mm: Vec<[f64; 2]>,
 }
 
 /// The exact stock change of one move: changed cells (ascending index) and
@@ -919,6 +936,9 @@ pub(crate) struct ToolGeom {
     /// Grooving blade: the trailing corner's nose center this far along z
     /// (signed by hand) from the leading corner's; zero for one nose.
     blade: f64,
+    /// A grooving blade (a Groove or FaceGroove insert), told by its kind:
+    /// a full-radius blade (width two nose radii) has `blade` zero (#461).
+    groove: bool,
     /// A drill on the axis: its radius and point length.
     drill: Option<(f64, f64)>,
     /// Works inside the part's bore (a drill or a boring tool).
@@ -1180,6 +1200,10 @@ pub(crate) fn tool_geometry(
             super::tool::Insert::FaceGroove { width_mm, .. } => width_mm - 2. * t.nose_radius_mm,
             _ => 0.,
         },
+        groove: matches!(
+            t.insert,
+            super::tool::Insert::Groove { .. } | super::tool::Insert::FaceGroove { .. }
+        ),
         drill: match t.insert {
             super::tool::Insert::Drill {
                 diameter_mm,
@@ -1194,9 +1218,50 @@ pub(crate) fn tool_geometry(
     })
 }
 
+/// Where the planner stood (`Planner::mark`), to go back to: everything a
+/// move changes.
+struct Mark {
+    stock: TurnStock,
+    events: usize,
+    deltas: usize,
+    position: [f64; 2],
+    emitted: [f64; 2],
+    next_id: u64,
+    last_cut: Option<([f64; 2], [f64; 2])>,
+    last_thread: Option<[f64; 2]>,
+}
+
 impl Planner<'_> {
     fn geometry(&self, t: &TurningTool) -> Result<ToolGeom, String> {
         tool_geometry(t, self.job.controlled_point)
+    }
+
+    /// Where the planner stands now, for `back_to`.
+    fn mark(&self) -> Mark {
+        Mark {
+            stock: self.stock.clone(),
+            events: self.events.len(),
+            deltas: self.deltas.len(),
+            position: self.position,
+            emitted: self.emitted,
+            next_id: self.next_id,
+            last_cut: self.last_cut,
+            last_thread: self.last_thread,
+        }
+    }
+
+    /// Undo every move planned since `mark`: as if they had never been
+    /// planned (nothing leaves the planner before an operation is planned
+    /// whole).
+    fn back_to(&mut self, mark: Mark) {
+        self.stock = mark.stock;
+        self.events.truncate(mark.events);
+        self.deltas.truncate(mark.deltas);
+        self.position = mark.position;
+        self.emitted = mark.emitted;
+        self.next_id = mark.next_id;
+        self.last_cut = mark.last_cut;
+        self.last_thread = mark.last_thread;
     }
 
     /// Check the tool standing where it is, with a rapid's checks (no tool
@@ -1372,7 +1437,7 @@ impl Planner<'_> {
                 // One nose following the arc while cutting: a grooving
                 // blade's flat, a drill and a thread are swept as lines only.
                 if matches!(kind, MoveKind::Rapid | MoveKind::Thread)
-                    || tool.blade != 0.
+                    || tool.groove
                     || tool.axial
                     || tool.drill.is_some()
                 {
@@ -2276,7 +2341,7 @@ fn native_arc(tool: &ToolGeom, seg: &Seg, sag: f64) -> bool {
         return false;
     };
     let r = (a[0] - c[0]).hypot(a[1] - c[1]);
-    tool.blade == 0.
+    !tool.groove
         && !tool.axial
         && tool.drill.is_none()
         && r >= 1e-6
@@ -2359,6 +2424,699 @@ fn first_reach(points: &[[f64; 2]], v: f64, inner: bool) -> Option<f64> {
         }
     }
     best
+}
+
+/// How steeply an outside tool's nose centre can follow a profile toward
+/// the chuck (#450), radians from the axis: `down` where the profile falls
+/// toward the chuck, else where it rises. Derived from the insert as the
+/// move checks model it (its outline and its body's image on the centre
+/// plane, relative to the nose centre): the nose, a nose radius from the
+/// profile's offset, is the insert's lowest point across the profile up to
+/// that angle, so no other part of it reaches below the nose's offset.
+/// Falling, the side that limits it is the one trailing the nose (an ISO
+/// insert's trailing edge: 180 degrees less the approach and included
+/// angles); rising, the one leading it. At most 90 degrees: a single-valued
+/// profile is never steeper.
+fn follow_limit(tool: &ToolGeom, down: bool) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    let rn = tool.rn;
+    // The nose's own vertices: its circumscribed polygon (`tool::circumscribed`,
+    // steps of at most 2 degrees), as `cutting_face` takes them.
+    let nose = rn / 1f64.to_radians().cos() * (1. + 1e-9) + 1e-12;
+    let points = tool
+        .insert
+        .iter()
+        .flatten()
+        .copied()
+        .chain(tool.insert_body.iter().flatten().map(|p| [p[0], p[1]]));
+    let mut limit = FRAC_PI_2;
+    for x in points {
+        let rho = x[0].hypot(x[1]);
+        if rho <= nose {
+            continue;
+        }
+        // Across a profile at angle t, the insert reaches past the nose's
+        // offset at x where x's angle lies within acos(rn / rho) of the
+        // direction into the profile: t from the axis, falling (that
+        // direction turned from straight down toward +z), or rising.
+        let half = (rn / rho).acos();
+        let phi = x[1].atan2(x[0]);
+        let centre = if down {
+            phi + FRAC_PI_2
+        } else {
+            -(phi + FRAC_PI_2)
+        };
+        for k in [-1., 0., 1.] {
+            let (lo, hi) = (centre + k * TAU - half, centre + k * TAU + half);
+            if lo < 0. && hi > 0. {
+                return 0.;
+            }
+            if lo >= 0. {
+                limit = limit.min(lo);
+            }
+        }
+    }
+    limit
+}
+
+/// What a roughing pass does behind where its axial cut is stopped (#450).
+#[derive(Default)]
+struct Behind {
+    /// The nose centre's feed moves after the stop: along the path over the
+    /// rise that stopped the pass and down it to the pass's level, along the
+    /// level until the path rises above it again (then over that rise the
+    /// same way), to the window's end. Empty: the pass ends at its stop.
+    moves: Vec<[f64; 2]>,
+    /// The highest point of the rise the pass ended at without going over
+    /// it: no pass at or below its level gets behind it.
+    blocked: Option<[f64; 2]>,
+}
+
+/// Behind a larger front: a stock removal cycle of type II (#450). A pass
+/// at radius `v` stopped where the nose-centre path `points` (front to
+/// back, z falling) rises above it goes on along the path, over the rise
+/// and down its far side to `v`, a feed move along the profile, then along
+/// `v` toward the chuck until the path rises above `v` again (gone over the
+/// same way) or the window ends at `z_end`. "After each pass along the Z
+/// axis, the tool will follow the path defined by PQ" (Haas Lathe
+/// Programming Manual, Haas Factory Outlet, rev. 12/2024, "G71 O.D./I.D.
+/// Stock Removal Cycle", Type II, p. 32), the profile not being monotonic
+/// in X there.
+///
+/// A rise is gone over only where the tool can follow all of it, from where
+/// the pass meets it down to the pass's level: no stretch of it steeper
+/// than `limits` (falling and rising, from `follow_limit`), which a wall
+/// facing the chuck (straight down, as behind a collar) always is. Where it
+/// cannot, the pass ends at the rise, as type I passes do, and the rise's
+/// highest point is returned as `blocked`: what lies behind it below its
+/// top is left (for a sharper insert, a groove or the part's other
+/// chucking), as it always was. Planning the pass down it would cut into
+/// the part. The first rise is `blocked` too when the path stands above the
+/// pass where it starts (the first point), or ends above it.
+///
+/// Where the window ends on a rise, the rise is followed only as far as it
+/// falls: one that only climbs to the window's end (a profile not getting
+/// smaller toward the chuck) is left to type I.
+fn behind_stop(points: &[[f64; 2]], v: f64, z_end: f64, [fall, climb]: [f64; 2]) -> Behind {
+    let beyond = |p: [f64; 2]| p[1] - v > 1e-9;
+    // Where a segment leaving the level (from `on`, not beyond it, to
+    // `off`) meets it: `first_reach`'s rule.
+    let level_at = |on: [f64; 2], off: [f64; 2]| {
+        if on[1] < v {
+            [on[0] + (v - on[1]) / (off[1] - on[1]) * (off[0] - on[0]), v]
+        } else {
+            [on[0], v]
+        }
+    };
+    let highest = |stretch: &[[f64; 2]]| {
+        stretch
+            .iter()
+            .copied()
+            .reduce(|a, p| if p[1] > a[1] { p } else { a })
+    };
+    // A stretch the tool follows: toward the chuck, falling no steeper than
+    // `fall` and rising no steeper than `climb` (radians from the axis).
+    let follows = |p: [f64; 2], q: [f64; 2]| {
+        let (du, dv) = (p[0] - q[0], q[1] - p[1]);
+        if du < -1e-9 {
+            return false;
+        }
+        if dv < 0. {
+            (-dv).atan2(du) <= fall + 1e-9
+        } else {
+            dv.atan2(du) <= climb + 1e-9
+        }
+    };
+    let n = points.len();
+    let Some(first) = points.iter().position(|&p| beyond(p)) else {
+        return Behind::default();
+    };
+    if first == 0 {
+        let rise: Vec<_> = points.iter().copied().take_while(|&p| beyond(p)).collect();
+        return Behind {
+            moves: vec![],
+            blocked: highest(&rise),
+        };
+    }
+    let mut moves = vec![];
+    let mut k = first;
+    let mut at = level_at(points[k - 1], points[k]);
+    loop {
+        if at[0] <= z_end {
+            return Behind {
+                moves,
+                blocked: None,
+            };
+        }
+        // The rise: `points[k..j]` beyond the level, `j` the first after
+        // them that is not (or the path's end).
+        let j = (k..n).find(|&m| !beyond(points[m])).unwrap_or(n);
+        let mut rise = vec![at];
+        let mut window_end = false;
+        for m in k..=j.min(n - 1) {
+            let (p, q) = (points[m - 1], points[m]);
+            let q = if m == j { level_at(q, p) } else { q };
+            if q[0] < z_end {
+                rise.push(chucking::cut(p, q, z_end));
+                window_end = true;
+                break;
+            }
+            rise.push(q);
+        }
+        if j == n && !window_end {
+            // The path ends above the level: no descent to follow.
+            return Behind {
+                moves,
+                blocked: highest(&rise),
+            };
+        }
+        if window_end {
+            match rise.windows(2).rposition(|w| w[1][1] < w[0][1] - 1e-9) {
+                Some(last) => rise.truncate(last + 2),
+                None => {
+                    return Behind {
+                        moves,
+                        blocked: None,
+                    };
+                }
+            }
+        }
+        if !rise.windows(2).all(|w| follows(w[0], w[1])) {
+            return Behind {
+                moves,
+                blocked: highest(&rise),
+            };
+        }
+        moves.extend_from_slice(&rise[1..]);
+        if window_end {
+            return Behind {
+                moves,
+                blocked: None,
+            };
+        }
+        // Along the level to where the path rises above it again.
+        match (j + 1..n).find(|&m| beyond(points[m])) {
+            Some(m) if level_at(points[m - 1], points[m])[0] > z_end => {
+                at = level_at(points[m - 1], points[m]);
+                moves.push(at);
+                k = m;
+            }
+            _ => {
+                moves.push([z_end, v]);
+                return Behind {
+                    moves,
+                    blocked: None,
+                };
+            }
+        }
+    }
+}
+
+/// A dip in a roughing path that the insert cannot follow down, bridged
+/// (#463).
+#[derive(Clone, Copy, Debug)]
+struct Dip {
+    /// The bridge's z range on the nose-centre path, ascending.
+    path: [f64; 2],
+    /// The profile's z range under it, ascending: from the profile point
+    /// the bridge leaves the path above to the one it comes down on it
+    /// above (each the profile's point nearest that path point: the
+    /// offset's point a nose radius and allowance from it).
+    left: [f64; 2],
+}
+
+/// The z of the point of the profile `segs` nearest to `p` (lines and
+/// arcs, each exactly).
+fn nearest_z(segs: &[Seg], p: [f64; 2]) -> f64 {
+    use std::f64::consts::TAU;
+    let dist = |q: [f64; 2]| (q[0] - p[0]).hypot(q[1] - p[1]);
+    let mut best = (f64::INFINITY, p[0]);
+    let mut take = |q: [f64; 2]| {
+        let d = dist(q);
+        if d < best.0 {
+            best = (d, q[0]);
+        }
+    };
+    for seg in segs {
+        take(seg.start());
+        take(seg.end());
+        match *seg {
+            Seg::Line { a, b } => {
+                let e = [b[0] - a[0], b[1] - a[1]];
+                let l2 = e[0] * e[0] + e[1] * e[1];
+                if l2 > 0. {
+                    let s = (((p[0] - a[0]) * e[0] + (p[1] - a[1]) * e[1]) / l2).clamp(0., 1.);
+                    take([a[0] + s * e[0], a[1] + s * e[1]]);
+                }
+            }
+            Seg::Arc { a, c, sweep, .. } => {
+                let r = (a[0] - c[0]).hypot(a[1] - c[1]);
+                let phi = (p[1] - c[1]).atan2(p[0] - c[0]);
+                let a0 = (a[1] - c[1]).atan2(a[0] - c[0]);
+                let rel = if sweep > 0. { phi - a0 } else { a0 - phi };
+                if rel.rem_euclid(TAU) <= sweep.abs() {
+                    take([c[0] + r * phi.cos(), c[1] + r * phi.sin()]);
+                }
+            }
+        }
+    }
+    best.1
+}
+
+/// The nose-centre path `points` (front to back, z falling) with each dip
+/// the insert cannot follow bridged (#463), for a roughing pass to descend
+/// along behind a larger front: a stretch falling toward the chuck more
+/// steeply than `fall` (from `follow_limit`), from where it starts along
+/// the line falling at `fall` to where the path comes back up to that line
+/// on a stretch rising toward the chuck (the dip's far side: a groove's
+/// back wall); and then the same, mirrored, for a stretch rising more
+/// steeply than `climb`, back from where it ends. The bridges are made as
+/// `finish_reach` makes them (#458), here on the planner's chain of the
+/// path: each meets the chain first where it comes down on it, so it
+/// passes over the dip and never below the chain, and across it the nose
+/// is the insert's lowest point (`follow_limit`). The move checks still
+/// check every move along them.
+///
+/// Only a dip is bridged. Where the line meets the path first on a stretch
+/// that does not rise (a step down to a smaller diameter, a steep taper
+/// ending on one) or never meets it again, the steep stretch is kept: it
+/// is a descent the insert cannot follow, not a recess it can pass over,
+/// and a pass stops at it as before (`behind_stop`). `profile`: the part's
+/// segments, for the profile's z range under each bridge.
+fn bridge_dips(
+    points: &[[f64; 2]],
+    profile: &[Seg],
+    [fall, climb]: [f64; 2],
+) -> (Vec<[f64; 2]>, Vec<Dip>) {
+    let mirror =
+        |pts: &[[f64; 2]]| -> Vec<[f64; 2]> { pts.iter().rev().map(|p| [-p[0], p[1]]).collect() };
+    let foot = |p: [f64; 2]| nearest_z(profile, p);
+    let (fallen, mut dips) = bridge_dip_falls(points, &foot, fall);
+    let (back, climbs) = bridge_dip_falls(&mirror(&fallen), &|p| -foot([-p[0], p[1]]), climb);
+    dips.extend(climbs.into_iter().map(|dip| Dip {
+        path: [-dip.path[1], -dip.path[0]],
+        left: [-dip.left[1], -dip.left[0]],
+    }));
+    (mirror(&back), dips)
+}
+
+/// `bridge_dips` for falls only: travel toward -z, falling steeper than
+/// `limit` bridged where the falling line comes down on a rising stretch.
+/// `foot`: the z of the profile's point under a path point.
+fn bridge_dip_falls(
+    points: &[[f64; 2]],
+    foot: &dyn Fn([f64; 2]) -> f64,
+    limit: f64,
+) -> (Vec<[f64; 2]>, Vec<Dip>) {
+    let n = points.len();
+    let Some(&start) = points.first() else {
+        return (vec![], vec![]);
+    };
+    let dir = [-limit.cos(), -limit.sin()];
+    let cross = |x: [f64; 2], y: [f64; 2]| x[0] * y[1] - x[1] * y[0];
+    let mut out = vec![start];
+    let mut dips = vec![];
+    let (mut cur, mut i) = (start, 0);
+    while i + 1 < n {
+        let q = points[i + 1];
+        let (du, dv) = (cur[0] - q[0], q[1] - cur[1]);
+        let len = du.hypot(dv);
+        if len <= 1e-12 {
+            i += 1;
+            continue;
+        }
+        if dv < 0. && (-dv).atan2(du) > limit + 1e-9 {
+            // Where the line falling at `limit` from `cur` first meets the
+            // path again (beyond `cur`, on this chord or a later one).
+            let mut hit: Option<(f64, usize, [f64; 2])> = None;
+            for j in i..n - 1 {
+                let (a, b) = (if j == i { cur } else { points[j] }, points[j + 1]);
+                let e = [b[0] - a[0], b[1] - a[1]];
+                let den = cross(dir, e);
+                if den.abs() <= 1e-15 * e[0].hypot(e[1]) {
+                    continue;
+                }
+                let w = [a[0] - cur[0], a[1] - cur[1]];
+                let (k, s) = (cross(w, e) / den, cross(w, dir) / den);
+                if k > 1e-9
+                    && (-1e-12..=1. + 1e-12).contains(&s)
+                    && hit.is_none_or(|(best, ..)| k < best)
+                {
+                    let s = s.clamp(0., 1.);
+                    let at = if s == 1. {
+                        b
+                    } else {
+                        [cur[0] + k * dir[0], cur[1] + k * dir[1]]
+                    };
+                    hit = Some((k, j, at));
+                }
+            }
+            // A dip: the path comes back up to the line there.
+            if let Some((_, j, at)) = hit
+                && points[j + 1][1] > points[j][1]
+            {
+                let (from, to) = (foot(cur), foot(at));
+                dips.push(Dip {
+                    path: [at[0], cur[0]],
+                    left: [from.min(to), from.max(to)],
+                });
+                if at != cur {
+                    out.push(at);
+                }
+                cur = at;
+                i = j;
+                continue;
+            }
+        }
+        out.push(q);
+        cur = q;
+        i += 1;
+    }
+    (out, dips)
+}
+
+/// One stretch of a finishing path (#458): a piece of the nose-centre
+/// offset, or a bridge over profile the insert cannot follow.
+#[derive(Clone, Copy, Debug)]
+struct Stretch {
+    seg: Seg,
+    bridge: bool,
+}
+
+/// How steeply a direction of travel falls toward the chuck (-z), radians
+/// from the axis: in (-pi, pi], above pi/2 where it turns back toward +z.
+fn falling(t: [f64; 2]) -> f64 {
+    (-t[1]).atan2(-t[0])
+}
+
+/// The piece of `seg` between parameters `s0` and `s1` (0 at its start, 1
+/// at its end; an arc's by angle), with its ends `p0` and `p1` as given.
+/// None: no length.
+fn piece_of(seg: &Seg, (s0, p0): (f64, [f64; 2]), (s1, p1): (f64, [f64; 2])) -> Option<Seg> {
+    let piece = match *seg {
+        Seg::Line { .. } => Seg::Line { a: p0, b: p1 },
+        Seg::Arc { c, sweep, .. } => Seg::Arc {
+            a: p0,
+            b: p1,
+            c,
+            sweep: sweep * (s1 - s0),
+        },
+    };
+    (s1 > s0 && piece.length() > 1e-9).then_some(piece)
+}
+
+/// Where a path whose travel is toward -z first falls more steeply than
+/// `limit`: the parameter and point, and whether the path is tangent to
+/// the falling line there (an arc bending down, which leaves that line
+/// and does not meet it again).
+fn steep_from(seg: &Seg, limit: f64) -> Option<(f64, [f64; 2], bool)> {
+    use std::f64::consts::PI;
+    let steep = |phi: f64| phi > limit + 1e-9;
+    let phi0 = falling(seg.tangent(false));
+    if steep(phi0) {
+        return Some((0., seg.start(), false));
+    }
+    let Seg::Arc { a, c, sweep, .. } = *seg else {
+        return None;
+    };
+    // Along an arc the direction turns with its sweep: counter-clockwise
+    // (bending toward the part, a convex corner) it falls more steeply
+    // until it passes `limit`; clockwise, only past turning back (pi).
+    let (s, tangent) = if sweep > 0. {
+        if (limit + 1e-9 - phi0) / sweep >= 1. {
+            return None;
+        }
+        (((limit - phi0) / sweep).max(0.), true)
+    } else {
+        let s = (phi0 + PI) / -sweep;
+        if s >= 1. {
+            return None;
+        }
+        (s, false)
+    };
+    if s == 0. {
+        return Some((0., a, tangent));
+    }
+    let r = (a[0] - c[0]).hypot(a[1] - c[1]);
+    let angle = (a[1] - c[1]).atan2(a[0] - c[0]) + sweep * s;
+    Some((s, [c[0] + r * angle.cos(), c[1] + r * angle.sin()], tangent))
+}
+
+/// Where the ray from `p` along the unit direction `d` first meets `seg`
+/// (beyond the ray's start, and past parameter `after` along the segment):
+/// the segment's parameter there and the point.
+fn ray_meets(p: [f64; 2], d: [f64; 2], seg: &Seg, after: f64) -> Option<(f64, [f64; 2])> {
+    use std::f64::consts::TAU;
+    let cross = |x: [f64; 2], y: [f64; 2]| x[0] * y[1] - x[1] * y[0];
+    let sub = |x: [f64; 2], y: [f64; 2]| [x[0] - y[0], x[1] - y[1]];
+    let ahead = |k: f64| k > 1e-9;
+    match *seg {
+        Seg::Line { a, b } => {
+            let e = sub(b, a);
+            let den = cross(d, e);
+            let w = sub(a, p);
+            if den.abs() <= 1e-15 * e[0].hypot(e[1]) {
+                // Along the ray: it meets the segment at its start.
+                let k = w[0] * d[0] + w[1] * d[1];
+                return (cross(w, d).abs() <= 1e-12 && ahead(k) && after < 0.).then_some((0., a));
+            }
+            let (k, t) = (cross(w, e) / den, cross(w, d) / den);
+            // (A meeting at a junction counts on both segments there.)
+            (ahead(k) && t > after && (-1e-12..=1. + 1e-12).contains(&t)).then(|| {
+                let t = t.clamp(0., 1.);
+                let q = if t == 0. {
+                    a
+                } else if t == 1. {
+                    b
+                } else {
+                    [p[0] + k * d[0], p[1] + k * d[1]]
+                };
+                (t, q)
+            })
+        }
+        Seg::Arc { a, c, sweep, .. } => {
+            let r = (a[0] - c[0]).hypot(a[1] - c[1]);
+            let f = sub(p, c);
+            let half = f[0] * d[0] + f[1] * d[1];
+            let disc = half * half - (f[0] * f[0] + f[1] * f[1] - r * r);
+            if disc < 0. {
+                return None;
+            }
+            let a0 = (a[1] - c[1]).atan2(a[0] - c[0]);
+            [-half - disc.sqrt(), -half + disc.sqrt()]
+                .into_iter()
+                .filter(|&k| ahead(k))
+                .filter_map(|k| {
+                    let q = [p[0] + k * d[0], p[1] + k * d[1]];
+                    let rel = (q[1] - c[1]).atan2(q[0] - c[0]) - a0;
+                    let turned = if sweep > 0. { rel } else { -rel }.rem_euclid(TAU);
+                    // Just short of the start by rounding: the start.
+                    let turned = if turned > TAU - 1e-12 { 0. } else { turned };
+                    let s = turned / sweep.abs();
+                    (s > after && s <= 1. + 1e-12).then_some((s.min(1.), q))
+                })
+                .min_by(|x, y| x.0.total_cmp(&y.0))
+        }
+    }
+}
+
+/// The finishing path with its travel toward -z bridged wherever it falls
+/// more steeply than `limit` (#458): from where it first does, along the
+/// line falling at `limit` to where the path comes up to that line again
+/// (or, where it never does, to the path's last z). `window`: the z range
+/// where the path is followed; a bridge wholly outside it is not made.
+fn bridge_falls(path: &[Stretch], limit: f64, [lo, hi]: [f64; 2]) -> Vec<Stretch> {
+    let n = path.len();
+    let d = [-limit.cos(), -limit.sin()];
+    let mut out = vec![];
+    let mut i = 0;
+    let mut rest = path.first().copied();
+    while let Some(here) = rest {
+        let next = |out: &mut Vec<Stretch>, i: &mut usize| {
+            out.push(here);
+            *i += 1;
+            path.get(*i).copied()
+        };
+        let Some((s, p, tangent)) = steep_from(&here.seg, limit) else {
+            rest = next(&mut out, &mut i);
+            continue;
+        };
+        // Where the path comes up to the line again: on this segment past
+        // `p` (an arc bending down only leaves its tangent), else on the
+        // first later segment that meets it.
+        let hit = (!tangent)
+            .then(|| ray_meets(p, d, &here.seg, s).map(|(t, q)| (i, here, t, q)))
+            .flatten()
+            .or_else(|| {
+                (i + 1..n).find_map(|j| {
+                    ray_meets(p, d, &path[j].seg, -1.).map(|(t, q)| (j, path[j], t, q))
+                })
+            });
+        let end = match hit {
+            Some((.., q)) => q,
+            None => {
+                let last = path[n - 1].seg.end()[0];
+                if limit.cos() > 1e-12 && last < p[0] {
+                    let k = (p[0] - last) / limit.cos();
+                    [p[0] + k * d[0], p[1] + k * d[1]]
+                } else {
+                    p
+                }
+            }
+        };
+        if p[0] < lo || end[0] > hi {
+            // Wholly outside where the path is followed.
+            rest = next(&mut out, &mut i);
+            continue;
+        }
+        out.extend(
+            piece_of(&here.seg, (0., here.seg.start()), (s, p)).map(|seg| Stretch {
+                seg,
+                bridge: here.bridge,
+            }),
+        );
+        if end != p {
+            out.push(Stretch {
+                seg: Seg::Line { a: p, b: end },
+                bridge: true,
+            });
+        }
+        let Some((j, there, t, q)) = hit else {
+            break;
+        };
+        i = j;
+        rest = match piece_of(&there.seg, (t, q), (1., there.seg.end())) {
+            Some(seg) => Some(Stretch {
+                seg,
+                bridge: there.bridge,
+            }),
+            None => {
+                i += 1;
+                path.get(i).copied()
+            }
+        };
+    }
+    out
+}
+
+/// A path turned end for end and mirrored across a plane of constant z:
+/// its travel still toward -z, rises become falls. Its own inverse.
+fn turned_round(path: &[Stretch]) -> Vec<Stretch> {
+    let m = |p: [f64; 2]| [-p[0], p[1]];
+    path.iter()
+        .rev()
+        .map(|s| Stretch {
+            seg: match s.seg {
+                Seg::Line { a, b } => Seg::Line { a: m(b), b: m(a) },
+                Seg::Arc { a, b, c, sweep } => Seg::Arc {
+                    a: m(b),
+                    b: m(a),
+                    c: m(c),
+                    sweep,
+                },
+            },
+            bridge: s.bridge,
+        })
+        .collect()
+}
+
+/// What an outside finishing path the insert can follow is (#458).
+struct Reach {
+    /// The path: the nose-centre offset where the insert follows it, and
+    /// lines between where it cannot.
+    path: Vec<Seg>,
+    /// The profile's z ranges under the bridges, ascending, joined.
+    left: Vec<[f64; 2]>,
+}
+
+/// The finishing path an outside insert can follow (#458): the nose-centre
+/// offset `path` (at `d`, the nose radius and allowance, from the profile)
+/// where it falls toward the chuck no more steeply than `fall` and rises no
+/// more steeply than `climb` (from `follow_limit`), and elsewhere bridged
+/// on the lowest path that does neither: from where the offset first falls
+/// too steeply, along the line falling at `fall`, and to where it last
+/// rises too steeply, along the line rising at `climb`, the two meeting
+/// where they cross or each coming down on the offset where it meets them.
+///
+/// That bridge is exact, not a tolerance: across a straight profile at
+/// those angles the nose is the insert's lowest point (`follow_limit`), so
+/// the insert stands wholly on the far side of every such line through its
+/// nose, a nose radius off. A nose centre above the lowest path below which
+/// no such falling or rising line drawn from any point of the offset lies
+/// keeps every point of the part outside the insert; that path is the
+/// offset with its steep stretches replaced by those lines, and it never
+/// passes below the offset. The move checks still check every move.
+///
+/// Nothing is changed when the insert follows the whole offset (the path
+/// is the same segments). `window`: the z range where the path is followed;
+/// the ranges reported are inside it.
+fn finish_reach(path: Vec<Seg>, d: f64, [fall, climb]: [f64; 2], [lo, hi]: [f64; 2]) -> Reach {
+    let stretches: Vec<Stretch> = path
+        .iter()
+        .map(|&seg| Stretch { seg, bridge: false })
+        .collect();
+    let fallen = bridge_falls(&stretches, fall, [lo, hi]);
+    let both = turned_round(&bridge_falls(&turned_round(&fallen), climb, [-hi, -lo]));
+    if both.len() == path.len() && both.iter().zip(&path).all(|(s, seg)| s.seg == *seg) {
+        return Reach { path, left: vec![] };
+    }
+    // The profile point a point of the offset is from: back along the
+    // outward normal (right of travel), by `d`.
+    let foot = |p: [f64; 2], t: [f64; 2]| [p[0] - d * t[1], p[1] + d * t[0]];
+    let mut left = vec![];
+    let mut k = 0;
+    while k < both.len() {
+        if !both[k].bridge {
+            k += 1;
+            continue;
+        }
+        let first = k;
+        while k < both.len() && both[k].bridge {
+            k += 1;
+        }
+        let from = match first.checked_sub(1) {
+            Some(before) => foot(both[first].seg.start(), both[before].seg.tangent(true)),
+            None => foot(path[0].start(), path[0].tangent(false)),
+        };
+        let to = match both.get(k) {
+            Some(after) => foot(after.seg.start(), after.seg.tangent(false)),
+            None => {
+                let last = path[path.len() - 1];
+                foot(last.end(), last.tangent(true))
+            }
+        };
+        left.push([from, to]);
+    }
+    // A path cut short at either end, where the insert follows none of
+    // the rest and no line meets it: the rest is left too.
+    let (start, end) = (path[0], path[path.len() - 1]);
+    if let Some(first) = both
+        .first()
+        .filter(|s| !s.bridge && s.seg.start() != start.start())
+    {
+        left.push([
+            foot(start.start(), start.tangent(false)),
+            foot(first.seg.start(), first.seg.tangent(false)),
+        ]);
+    }
+    if let Some(last) = both
+        .last()
+        .filter(|s| !s.bridge && s.seg.end() != end.end())
+    {
+        left.push([
+            foot(last.seg.end(), last.seg.tangent(true)),
+            foot(end.end(), end.tangent(true)),
+        ]);
+    }
+    let left = left
+        .into_iter()
+        .map(|[from, to]| [from[0].min(to[0]).max(lo), from[0].max(to[0]).min(hi)])
+        .filter(|range| range[1] - range[0] > 1e-9)
+        .collect();
+    Reach {
+        path: both.into_iter().map(|s| s.seg).collect(),
+        left: chucking::joined(left),
+    }
 }
 
 /// The refusal of a roughing pass behind a front bound that cannot be
@@ -2472,15 +3230,114 @@ fn pass_levels(
     levels
 }
 
+/// The stock in hand (#468): the largest outer radius still standing over
+/// z `z0` to `z1` (the smallest inner one, `inside` a bore), over the bins
+/// that may hold material. None where none may.
+fn standing(stock: &TurnStock, [z0, z1]: [f64; 2], inside: bool) -> Option<f64> {
+    let radii = (0..stock.cells().len())
+        .filter(|&i| {
+            let [a, b] = stock.bin(i);
+            let c = stock.cells()[i];
+            b > z0 && a < z1 && c.outer.upper_mm > c.inner.lower_mm
+        })
+        .map(|i| {
+            let c = stock.cells()[i];
+            if inside {
+                c.inner.lower_mm
+            } else {
+                c.outer.upper_mm
+            }
+        });
+    let found = if inside {
+        radii.fold(f64::INFINITY, f64::min)
+    } else {
+        radii.fold(f64::NEG_INFINITY, f64::max)
+    };
+    found.is_finite().then_some(found)
+}
+
+/// The stock in hand (#468): the frontmost z at which material may still
+/// stand between radii `r0` and `r1`. None where none may.
+fn standing_face(stock: &TurnStock, [r0, r1]: [f64; 2]) -> Option<f64> {
+    let face = (0..stock.cells().len())
+        .filter(|&i| {
+            let c = stock.cells()[i];
+            c.outer.upper_mm > c.inner.lower_mm && c.outer.upper_mm > r0 && c.inner.lower_mm < r1
+        })
+        .map(|i| stock.bin(i)[1])
+        .fold(f64::NEG_INFINITY, f64::max);
+    face.is_finite().then_some(face)
+}
+
+/// A rapid on trial (#468): planned if every check passes it, and
+/// otherwise undone as if it had never been planned (false). The checks
+/// are the rapid's own, unchanged.
+fn rapid_if_clear(
+    p: &mut Planner,
+    geom: &ToolGeom,
+    id: &str,
+    to: [f64; 2],
+    report: &mut TurnReport,
+) -> Result<bool, String> {
+    let (mark, kept) = (p.mark(), report.clone());
+    match p.emit(geom, id, to, MoveKind::Rapid, None, report) {
+        Ok(()) => Ok(true),
+        Err(error) if error == CANCELLED => Err(error),
+        Err(_) => {
+            p.back_to(mark);
+            *report = kept;
+            Ok(false)
+        }
+    }
+}
+
+/// Before a radial plunge at `u` from `top` (where the tool is, clear of
+/// the bar) to `bottom` (#468): a rapid toward the stock still standing
+/// under the blade (z `z0` to `z1`), to one clearance short of it, so the
+/// feed starts at the stock in hand and not at the bar it was cut from.
+/// Returned: the nose-center radius the feed starts from (`top` where that
+/// rapid is not clear, or nothing is gained) and the one the stock begins
+/// at.
+#[allow(clippy::too_many_arguments)]
+fn down_to_stock(
+    p: &mut Planner,
+    geom: &ToolGeom,
+    id: &str,
+    u: f64,
+    [top, bottom]: [f64; 2],
+    over: [f64; 2],
+    [rn, clearance]: [f64; 2],
+    report: &mut TurnReport,
+) -> Result<[f64; 2], String> {
+    let inside = bottom > top;
+    let Some(stands) = standing(&p.stock, over, inside) else {
+        return Ok([top, top]);
+    };
+    let (surface, start) = if inside {
+        let surface = (stands - rn).clamp(top, bottom);
+        (surface, (surface - clearance).max(top))
+    } else {
+        let surface = (stands + rn).clamp(bottom, top);
+        (surface, (surface + clearance).min(top))
+    };
+    if (start - top).abs() <= 1e-6 || !rapid_if_clear(p, geom, id, [u, start], report)? {
+        return Ok([top, surface]);
+    }
+    Ok([start, surface])
+}
+
 /// A radial plunge of the nose center at `u` from `top` down to `bottom`,
-/// in pecks (retracting half a peck after each) when `peck` is set.
+/// in pecks (retracting half a peck after each, no further than `top`)
+/// when `peck` is set. The pecks count from `surface`, where the stock in
+/// hand begins (#468): the first one feeds through the clearance over it
+/// and one peck in.
 #[allow(clippy::too_many_arguments)]
 fn plunge(
     p: &mut Planner,
     geom: &ToolGeom,
     id: &str,
     u: f64,
-    top: f64,
+    [top, surface]: [f64; 2],
     bottom: f64,
     peck: Option<f64>,
     feed: Option<f64>,
@@ -2490,7 +3347,11 @@ fn plunge(
     let s = if bottom < top { 1. } else { -1. };
     match peck {
         Some(step) if step > 0. => {
-            let mut r = top;
+            let mut r = surface;
+            if s * (r - bottom) <= 1e-9 {
+                // Nothing stands over the bottom: one feed to it.
+                return p.emit(geom, id, [u, bottom], MoveKind::Plunge, feed, report);
+            }
             while s * (r - bottom) > 1e-9 {
                 r = if s > 0. {
                     (r - step).max(bottom)
@@ -2776,6 +3637,7 @@ impl<'a> TurnSession<'a> {
                 .and_then(|b| b.model.as_ref())
                 .and_then(|m| m.max_hull_error_mm),
             left_for_another_setup_z_mm: vec![],
+            left_for_another_tool_z_mm: vec![],
         };
         if active.as_deref() != Some(tool_id.as_str()) {
             if active.is_some() {
@@ -2960,26 +3822,36 @@ impl<'a> TurnSession<'a> {
                         "{id}: depth_of_cut_mm and retract_mm must be positive, allowance_mm not negative"
                     ));
                 }
-                let path = job.part.offset(rn + allowance_mm)?;
+                // What the nose cannot enter (a groove narrower than it, a
+                // step lower than it) the path passes over, and is reported
+                // as left for another tool (#467).
+                let super::profile::Reach { path, left: tight } =
+                    job.part.reach(rn + allowance_mm)?;
                 let points = chain(&path, tol / 4.);
                 // Where the passes work (#418): between the operation's
                 // bounds, at most to the clearance in front of the chuck.
                 // With bounds or a grip, the rest of the profile is
                 // reported as left for another operation or chucking.
                 let window = chucking::window(&id, job, *z_from_mm, *z_to_mm)?;
-                report.left_for_another_setup_z_mm = window.left.clone();
                 let z_end = window.lo;
                 // The passes start beyond the stock end, or the clearance in
                 // front of a front bound inside it.
                 let begin = window
                     .hi
                     .map_or(z_start, |hi| z_start.min(hi + job.clearance_mm));
-                // The path a pass can meet: all of it, or what lies behind
-                // the front bound.
+                // The path a pass can meet: all of it, or, with a front
+                // bound, all of it behind where the passes start. A pass
+                // runs from `begin`, so the path between the bound and
+                // `begin` stops it as the path behind the bound does (#447:
+                // the path was once clipped at the bound, and a pass below
+                // a front larger than the window ran through it).
                 let ahead = match window.hi {
-                    Some(hi) => chucking::clip(&points, f64::NEG_INFINITY, hi),
+                    Some(hi) => chucking::clip(&points, f64::NEG_INFINITY, hi.max(begin)),
                     None => vec![points.clone()],
                 };
+                // A pass is cut only where it enters the window: stopped at
+                // or in front of the front bound it removes nothing there.
+                let enter = window.hi.map_or(begin, |hi| hi.min(begin));
                 let reach = |v: f64| {
                     ahead
                         .iter()
@@ -3010,25 +3882,115 @@ impl<'a> TurnSession<'a> {
                         "{id}: no part of the profile lies between z {z_end} and z {z_top}, where this operation turns"
                     ));
                 }
+                // Behind a front larger than what follows (#450): how
+                // steeply the tool follows the profile down and up.
+                let limits = [follow_limit(&geom, true), follow_limit(&geom, false)];
+                // The tops of the rises no pass gets over (for the report).
+                let mut blocked: Vec<[f64; 2]> = vec![];
+                // The path with its dips bridged (#463), made when a pass
+                // first needs it, and the dips the passes went past.
+                let mut bridged: Option<(Vec<[f64; 2]>, Vec<Dip>)> = None;
+                let profile = job.part.segments()?;
+                let mut left_dips: Vec<Dip> = vec![];
                 let mut first = true;
-                for v_pass in
-                    pass_levels(&points, [z_end, z_top], top + rn, lowest, *depth_of_cut_mm)
-                {
+                // From the stock in hand over the stretch (#468), not from
+                // the bar: what an earlier operation turned down is not
+                // passed over again level by level.
+                let stands = standing(&planner.stock, [z_end, z_top], false)
+                    .map_or(top, |stands| stands.min(top));
+                for v_pass in pass_levels(
+                    &points,
+                    [z_end, z_top],
+                    stands + rn,
+                    lowest,
+                    *depth_of_cut_mm,
+                ) {
                     let stop = reach(v_pass);
-                    if stop < begin - tol {
-                        let descent = if first {
-                            first = false;
-                            approach(&mut *planner, &mut report, [begin, v_pass])
+                    // Type II (#450): behind the rise that stops the axial
+                    // cut, along the profile over it and down to the pass.
+                    // On the one piece of path the pass meets; it goes on
+                    // only from a stop behind where it starts.
+                    // Where the path down is stopped by a dip the insert
+                    // cannot follow (a groove behind the front, #463), the
+                    // pass descends along the path with the dip bridged.
+                    // Only then: a pass the path never stops is planned as
+                    // before.
+                    let goes_on = stop < begin - tol;
+                    let mut plain = match ahead.as_slice() {
+                        [piece] => behind_stop(piece, v_pass, z_end, limits),
+                        _ => Behind::default(),
+                    };
+                    // The pass over the bridged path, and the dips it goes
+                    // past, where it takes that path.
+                    let mut over: Option<(Behind, Vec<Dip>)> = None;
+                    if let [piece] = ahead.as_slice()
+                        && plain.blocked.is_some()
+                    {
+                        let (path, dips) =
+                            bridged.get_or_insert_with(|| bridge_dips(piece, &profile, limits));
+                        let bridged_pass = behind_stop(path, v_pass, z_end, limits);
+                        // Taken only where it brings the pass down to its
+                        // level behind a dip: a bridge the pass rides
+                        // without coming down behind it (a groove in a
+                        // collar the pass is below) gains nothing, and the
+                        // pass is left as it was. Where the pass ends on
+                        // the wall the bridge comes down on (a shoulder
+                        // facing the front, #466), its end and the
+                        // bridge's are the same z computed two ways: equal
+                        // within rounding.
+                        let reached = bridged_pass
+                            .moves
+                            .iter()
+                            .filter(|p| (p[1] - v_pass).abs() <= 1e-9)
+                            .map(|p| p[0])
+                            .fold(f64::INFINITY, f64::min);
+                        let past_stop = |dip: &&Dip| dip.path[1] <= stop;
+                        if dips
+                            .iter()
+                            .filter(past_stop)
+                            .any(|dip| dip.path[0] >= reached - 1e-9)
+                        {
+                            // The dips the pass goes past.
+                            let deepest = bridged_pass
+                                .moves
+                                .iter()
+                                .map(|p| p[0])
+                                .fold(f64::INFINITY, f64::min);
+                            let crossed = dips
+                                .iter()
+                                .filter(past_stop)
+                                .filter(|dip| dip.path[0] >= deepest)
+                                .copied()
+                                .collect();
+                            over = Some((bridged_pass, crossed));
+                        }
+                    }
+                    if !goes_on {
+                        plain.moves.clear();
+                        if let Some((pass, crossed)) = &mut over {
+                            pass.moves.clear();
+                            crossed.clear();
+                        }
+                    }
+                    // The pass along `behind`: down to its level beyond the
+                    // stock end, along it to its stop, on behind it, and
+                    // back out to where the passes start.
+                    let cut = |planner: &mut Planner,
+                               report: &mut TurnReport,
+                               behind: &Behind,
+                               first: &mut bool|
+                     -> Result<(), String> {
+                        // How far toward the chuck the pass gets.
+                        let deepest = behind.moves.iter().map(|p| p[0]).fold(stop, f64::min);
+                        if deepest >= enter - tol {
+                            return Ok(());
+                        }
+                        let descent = if *first {
+                            *first = false;
+                            approach(&mut *planner, report, [begin, v_pass])
                         } else {
                             // Beyond the stock end: straight down to the pass.
-                            planner.emit(
-                                &geom,
-                                &id,
-                                [begin, v_pass],
-                                MoveKind::Rapid,
-                                None,
-                                &mut report,
-                            )
+                            planner.emit(&geom, &id, [begin, v_pass], MoveKind::Rapid, None, report)
                         };
                         if let Err(error) = descent {
                             // A pass behind a front bound inside the stock is
@@ -3060,34 +4022,151 @@ impl<'a> TurnSession<'a> {
                             }
                             return Err(error);
                         }
+                        planner.emit(&geom, &id, [stop, v_pass], MoveKind::Cut, feed, report)?;
+                        for &to in &behind.moves {
+                            planner.emit(&geom, &id, to, MoveKind::Cut, feed, report)?;
+                        }
+                        let end = planner.position;
                         planner.emit(
                             &geom,
                             &id,
-                            [stop, v_pass],
-                            MoveKind::Cut,
-                            feed,
-                            &mut report,
-                        )?;
-                        planner.emit(
-                            &geom,
-                            &id,
-                            [stop + retract_mm, v_pass + retract_mm],
+                            [end[0] + retract_mm, end[1] + retract_mm],
                             MoveKind::Retract,
                             feed,
-                            &mut report,
+                            report,
                         )?;
                         let pos = planner.position;
-                        planner.emit(
-                            &geom,
-                            &id,
-                            [begin, pos[1]],
-                            MoveKind::Rapid,
-                            None,
-                            &mut report,
-                        )?;
+                        if !behind.moves.is_empty() {
+                            // Behind the rise: out to the safe radius over it
+                            // before going back to where the passes start.
+                            planner.emit(
+                                &geom,
+                                &id,
+                                [pos[0], pos[1].max(safe_r)],
+                                MoveKind::Rapid,
+                                None,
+                                report,
+                            )?;
+                        }
+                        let pos = planner.position;
+                        planner.emit(&geom, &id, [begin, pos[1]], MoveKind::Rapid, None, report)?;
                         report.passes += 1;
-                    }
+                        Ok(())
+                    };
+                    // A pass that cuts nothing is not made (#468): one
+                    // stopped in front of the faced end, or over what an
+                    // earlier operation turned down. Planned, and undone
+                    // where it left the stock as it was.
+                    let cut = |planner: &mut Planner,
+                               report: &mut TurnReport,
+                               behind: &Behind,
+                               first: &mut bool|
+                     -> Result<(), String> {
+                        let (mark, kept, was_first) = (planner.mark(), report.clone(), *first);
+                        cut(planner, report, behind, first)?;
+                        if planner.stock.cells() == mark.stock.cells() {
+                            planner.back_to(mark);
+                            *report = kept;
+                            *first = was_first;
+                        }
+                        Ok(())
+                    };
+                    // The bridged pass is planned only where every one of
+                    // its moves passes the move checks as it is (#466). Where
+                    // one is refused, the pass is undone and planned on the
+                    // plain path, exactly as before #463: what the bridge
+                    // would have reached stays reported as left for another
+                    // tool (`blocked`), and nothing reaches the program but
+                    // checked moves. (Behind a front-facing shoulder, a
+                    // pass coming down the bridge at the insert's trailing
+                    // angle could start along its level with the
+                    // worst-case insert body under its trailing side
+                    // inside the stock the descent left, as the stock
+                    // model holds it.)
+                    let (behind, crossed) = match over {
+                        Some((pass, crossed)) if !pass.moves.is_empty() => {
+                            let (mark, kept, was_first) = (planner.mark(), report.clone(), first);
+                            match cut(&mut *planner, &mut report, &pass, &mut first) {
+                                Ok(()) => (pass, crossed),
+                                Err(error) if error == CANCELLED => return Err(error),
+                                Err(_) => {
+                                    planner.back_to(mark);
+                                    report = kept;
+                                    first = was_first;
+                                    cut(&mut *planner, &mut report, &plain, &mut first)?;
+                                    (plain, vec![])
+                                }
+                            }
+                        }
+                        Some((pass, crossed)) => {
+                            cut(&mut *planner, &mut report, &pass, &mut first)?;
+                            (pass, crossed)
+                        }
+                        None => {
+                            cut(&mut *planner, &mut report, &plain, &mut first)?;
+                            (plain, vec![])
+                        }
+                    };
+                    blocked.extend(behind.blocked);
+                    left_dips.extend(crossed);
                 }
+                // Left for another operation or chucking (bounded only):
+                // the profile outside the window.
+                report.left_for_another_setup_z_mm = window.left.clone();
+                // Left for another tool (#458): in the window, what lies
+                // behind a rise no pass gets over (#447, #450), below its
+                // top. Another chucking would not reach it either: a
+                // sharper insert or a grooving tool does. And the profile
+                // under each dip a pass went past on its bridge (#463).
+                report.left_for_another_tool_z_mm = chucking::joined(
+                    blocked
+                        .iter()
+                        .flat_map(|&peak| {
+                            // The stretches are the nose centre's: it
+                            // leaves the peak's level up to a nose (and
+                            // the allowance) behind the profile's corner
+                            // the fall begins at, and is back at it as far
+                            // in front of the corner a rise ends at. The
+                            // report is of the profile: each end is put on
+                            // that corner, where there is one.
+                            let d = rn + allowance_mm;
+                            let corner = move |z: f64, ahead: f64| {
+                                job.part
+                                    .points
+                                    .iter()
+                                    .filter(|p| p[0] >= peak[1] - d - tol)
+                                    .map(|p| p[1])
+                                    .filter(|c| {
+                                        let off = (c - z) * ahead;
+                                        (-1e-9..=d + tol).contains(&off)
+                                    })
+                                    .min_by(|a, b| (a - z).abs().total_cmp(&(b - z).abs()))
+                                    .unwrap_or(z)
+                            };
+                            chucking::behind_peak(
+                                &points,
+                                [z_end, z_top],
+                                peak,
+                                tol,
+                                job.part.z_range(),
+                            )
+                            .into_iter()
+                            .map(move |[end, start]| {
+                                [corner(end, -1.).max(z_end), corner(start, 1.).min(z_top)]
+                            })
+                        })
+                        .chain(
+                            left_dips
+                                .iter()
+                                .map(|dip| dip.left)
+                                .chain(tight)
+                                .filter_map(|left| {
+                                    let range = [left[0].max(z_end), left[1].min(z_top)];
+                                    (range[1] - range[0] > 1e-9).then_some(range)
+                                }),
+                        )
+                        .collect(),
+                );
             }
             TurnOperation::Groove {
                 z_from_mm,
@@ -3101,7 +4180,7 @@ impl<'a> TurnSession<'a> {
                 let feed = feed_of(*feed_mm_rev)?;
                 let width = geom.blade.abs() + 2. * rn;
                 let (z_lo, z_hi) = (z_from_mm.min(*z_to_mm), z_from_mm.max(*z_to_mm));
-                if geom.blade == 0.
+                if !geom.groove
                     || z_hi - z_lo < width - tol
                     || !(*overlap_mm >= 0. && *overlap_mm < width)
                 {
@@ -3179,12 +4258,24 @@ impl<'a> TurnSession<'a> {
                     } else {
                         planner.emit(&geom, &id, [u, clear], MoveKind::Rapid, None, &mut report)?;
                     }
+                    // The feed starts at the stock in hand under the blade
+                    // (#468), not at the bar.
+                    let from = down_to_stock(
+                        &mut *planner,
+                        &geom,
+                        &id,
+                        u,
+                        [clear, bottom],
+                        [z - rn, z + geom.blade.abs() + rn],
+                        [rn, job.clearance_mm],
+                        &mut report,
+                    )?;
                     plunge(
                         &mut *planner,
                         &geom,
                         &id,
                         u,
-                        clear,
+                        from,
                         bottom,
                         *peck_mm,
                         feed,
@@ -3340,7 +4431,11 @@ impl<'a> TurnSession<'a> {
                         "{id}: inside roughing needs a boring tool (side inner), a positive depth of cut and retract, allowance not negative"
                     ));
                 }
-                let points = chain(&bore.bore_path(rn + allowance_mm)?, tol / 4.);
+                // What of the bore the nose cannot enter the path passes
+                // over, and is reported as left for another tool (#467).
+                let reach = bore.bore_reach(rn + allowance_mm)?;
+                report.left_for_another_tool_z_mm = reach.left;
+                let points = chain(&reach.path, tol / 4.);
                 let front = job.part.z_range()[1];
                 // The hole already open: the least certain bore over the
                 // length to rough.
@@ -3431,7 +4526,10 @@ impl<'a> TurnSession<'a> {
                         "{id}: compensation=\"control\" is planned for thermal cutting only (ThermalCut): use \"computer\" or \"wear\""
                     ));
                 }
-                let path = bore.bore_path(rn + allowance_mm)?;
+                // What of the bore the nose cannot enter the path passes
+                // over, and is reported as left for another tool (#467).
+                let super::profile::Reach { path, left } = bore.bore_reach(rn + allowance_mm)?;
+                report.left_for_another_tool_z_mm = left;
                 let first = path[0].start();
                 approach(&mut *planner, &mut report, [z_start, first[1]])?;
                 // Wear compensation: inside, the tool is on the left of the
@@ -3598,9 +4696,34 @@ impl<'a> TurnSession<'a> {
                     } else {
                         planner.emit(&geom, &id, [entry, v], MoveKind::Rapid, None, &mut report)?;
                     }
+                    // The feed starts at the face in hand under the blade
+                    // (#468: the bar's end may have been faced off), one
+                    // clearance in front of it where a rapid there is
+                    // clear, and the pecks count from that face.
+                    let surface = standing_face(&planner.stock, [v - rn, v + geom.blade + rn])
+                        .map_or(entry, |face| (face + rn).clamp(bottom, entry));
+                    let start = (surface + job.clearance_mm).min(entry);
+                    let entry_k = if start < entry - 1e-6
+                        && rapid_if_clear(&mut *planner, &geom, &id, [start, v], &mut report)?
+                    {
+                        start
+                    } else {
+                        entry
+                    };
                     match peck_mm {
                         Some(step) if *step > 0. => {
-                            let mut u = entry;
+                            let mut u = surface;
+                            if u <= bottom + 1e-9 {
+                                // Nothing stands over the bottom.
+                                planner.emit(
+                                    &geom,
+                                    &id,
+                                    [bottom, v],
+                                    MoveKind::Plunge,
+                                    feed,
+                                    &mut report,
+                                )?;
+                            }
                             while u > bottom + 1e-9 {
                                 u = (u - step).max(bottom);
                                 planner.emit(
@@ -3612,7 +4735,7 @@ impl<'a> TurnSession<'a> {
                                     &mut report,
                                 )?;
                                 if u > bottom {
-                                    let back = (u + step / 2.).min(entry);
+                                    let back = (u + step / 2.).min(entry_k);
                                     planner.emit(
                                         &geom,
                                         &id,
@@ -3658,7 +4781,10 @@ impl<'a> TurnSession<'a> {
                 match peck_mm {
                     Some(step) if *step > 0. => {
                         let mut z = z_start;
-                        let face = job.stock.z_max_mm;
+                        // The face in hand on the axis (#468), not the
+                        // bar's end before it was faced.
+                        let face = standing_face(&planner.stock, [0., 1e-9])
+                            .map_or(job.stock.z_max_mm, |face| face.min(job.stock.z_max_mm));
                         while z > depth_z_mm + tol {
                             let to = (z.min(face) - step).max(*depth_z_mm);
                             planner.emit(
@@ -3720,7 +4846,7 @@ impl<'a> TurnSession<'a> {
                 ..
             } => {
                 let feed = feed_of(*feed_mm_rev)?;
-                if geom.blade == 0. || geom.inner {
+                if !geom.groove || geom.inner {
                     return Err(format!(
                         "{id}: parting off needs an outside grooving insert"
                     ));
@@ -3732,12 +4858,24 @@ impl<'a> TurnSession<'a> {
                     z_mm - rn
                 };
                 approach(&mut *planner, &mut report, [u, safe_r])?;
+                // The feed starts at the stock in hand under the blade
+                // (#468), not at the bar.
+                let from = down_to_stock(
+                    &mut *planner,
+                    &geom,
+                    &id,
+                    u,
+                    [safe_r, 0.],
+                    [u - rn, u + geom.blade.abs() + rn],
+                    [rn, job.clearance_mm],
+                    &mut report,
+                )?;
                 plunge(
                     &mut *planner,
                     &geom,
                     &id,
                     u,
-                    safe_r,
+                    from,
                     0.,
                     *peck_mm,
                     feed,
@@ -3760,7 +4898,10 @@ impl<'a> TurnSession<'a> {
                     ));
                 }
                 let feed = feed_of(*feed_mm_rev)?;
-                let path = job.part.offset(rn + allowance_mm)?;
+                // What the nose cannot enter the path passes over, and is
+                // reported as left for another tool (#467).
+                let super::profile::Reach { path, left: tight } =
+                    job.part.reach(rn + allowance_mm)?;
                 // Where the path is followed (#418): between the operation's
                 // bounds, at most to the clearance in front of the chuck.
                 // With bounds or a grip the path is cut exactly there, and
@@ -3768,6 +4909,43 @@ impl<'a> TurnSession<'a> {
                 // operation or chucking.
                 let window = chucking::window(&id, job, *z_from_mm, *z_to_mm)?;
                 report.left_for_another_setup_z_mm = window.left.clone();
+                let in_window = |left: [f64; 2]| {
+                    let range = [
+                        left[0].max(window.lo),
+                        left[1].min(window.hi.unwrap_or(f64::INFINITY)),
+                    ];
+                    (range[1] - range[0] > 1e-9).then_some(range)
+                };
+                report.left_for_another_tool_z_mm =
+                    tight.iter().copied().filter_map(in_window).collect();
+                // Where the insert cannot follow the path (#458): bridged at
+                // the steepest angles it follows, as roughing goes over a
+                // rise (#450), and the profile under the bridge reported as
+                // left for another tool. A path it follows wholly is
+                // unchanged.
+                let path = if geom.inner || geom.axial || geom.drill.is_some() {
+                    path
+                } else {
+                    let reach = finish_reach(
+                        path,
+                        rn + allowance_mm,
+                        [follow_limit(&geom, true), follow_limit(&geom, false)],
+                        [window.lo, window.hi.unwrap_or(f64::INFINITY)],
+                    );
+                    report.left_for_another_tool_z_mm = chucking::joined(
+                        reach
+                            .left
+                            .into_iter()
+                            .chain(std::mem::take(&mut report.left_for_another_tool_z_mm))
+                            .collect(),
+                    );
+                    reach.path
+                };
+                if path.is_empty() {
+                    return Err(format!(
+                        "{id}: the insert can follow none of the profile's nose-centre path: check the insert's angles against the profile"
+                    ));
+                }
                 let limit = window.lo;
                 let begin = path[0].start();
                 let (first, moves) = if window.bounded {
@@ -4207,6 +5385,7 @@ impl TurnReplay {
                     min_holder_clearance_mm: f64::INFINITY,
                     max_model_hull_error_mm: None,
                     left_for_another_setup_z_mm: vec![],
+                    left_for_another_tool_z_mm: vec![],
                 };
                 planner.position = [start[2] - geom.tip[0], start[0] - geom.tip[1]];
                 // Read back, the regroup goes where the posted program writes
@@ -4263,6 +5442,7 @@ impl TurnReplay {
                     .and_then(|b| b.model.as_ref())
                     .and_then(|m| m.max_hull_error_mm),
                 left_for_another_setup_z_mm: vec![],
+                left_for_another_tool_z_mm: vec![],
             };
             // Program point to nose center: a translation, the arc's center
             // with it.
@@ -5225,6 +6405,281 @@ mod tests {
         assert!(plan_err(&bad).contains("into the part"));
     }
 
+    /// An operation's moves of a kind: the tool tip's (x, z) at each one's
+    /// start and end.
+    fn tips(plan: &TurnPlan, op: &str, kind: MoveKind) -> Vec<[[f64; 2]; 2]> {
+        plan.events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Motion { motion } if motion.operation == op && motion.kind == kind => {
+                    let (a, b) = (motion.curve.start(), motion.curve.end());
+                    Some([[a[0], a[2]], [b[0], b[2]]])
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #468: a groove and a part-off after the rough feed from one
+    /// clearance over the diameter the rough left (15.3), not from over
+    /// the 40 mm bar, and the groove's pecks count from that diameter.
+    #[test]
+    fn plunges_start_at_the_stock_in_hand() {
+        let j = groove_job();
+        let plan = plan(&j).unwrap();
+        let clearance = j.clearance_mm;
+        for op in ["groove", "part_off"] {
+            let plunges = tips(&plan, op, MoveKind::Plunge);
+            let from = plunges[0][0][0];
+            assert!(
+                from > 15.3 && from <= 15.3 + clearance + 1e-6,
+                "{op}: {plunges:?}"
+            );
+            // The rapid down to there comes from over the bar.
+            let rapids = tips(&plan, op, MoveKind::Rapid);
+            assert!(
+                rapids
+                    .iter()
+                    .any(|r| r[0][0] > 20. && (r[1][0] - from).abs() < 1e-9 && r[0][1] == r[1][1]),
+                "{op}: {rapids:?}"
+            );
+        }
+        // The first peck (1 mm) ends 1 mm into the stock in hand; before,
+        // five pecks were fed between the bar's clearance and it.
+        let pecks = tips(&plan, "groove", MoveKind::Plunge);
+        assert!((pecks[0][1][0] - 14.3).abs() < 1e-6, "{pecks:?}");
+        assert!(pecks.iter().all(|p| p[1][0] < 15.3), "{pecks:?}");
+        // The groove and the cut-off are what they were.
+        for (i, c) in plan.stock.cells().iter().enumerate() {
+            let [z0, z1] = plan.stock.bin(i);
+            if z0 >= -27.75 && z1 <= -25.25 {
+                assert!((c.outer.upper_mm - 12.).abs() < 1e-6, "groove {z0} {c:?}");
+            }
+        }
+        // With no rough before them, the bar is the stock in hand: the
+        // plunges start over it as they always did.
+        let mut bare = j.clone();
+        bare.operations.remove(1);
+        let plan = self::plan(&bare).unwrap();
+        let plunges = tips(&plan, "groove", MoveKind::Plunge);
+        assert!(plunges[0][0][0] > 20., "{plunges:?}");
+    }
+
+    /// #468: a rough over what an earlier rough turned makes no pass.
+    #[test]
+    fn a_second_rough_over_the_same_stretch_cuts_nothing() {
+        let mut j = job();
+        j.operations.truncate(2);
+        let mut again = j.operations[1].clone();
+        if let TurnOperation::Rough { id, .. } = &mut again {
+            *id = "rough_again".into();
+        }
+        j.operations.push(again);
+        let plan = plan(&j).unwrap();
+        assert!(plan.reports[1].passes > 0);
+        assert_eq!(plan.reports[2].passes, 0, "{:?}", plan.reports[2]);
+        assert!(tips(&plan, "rough_again", MoveKind::Cut).is_empty());
+        // A rough with a smaller depth of cut after it starts from the
+        // stock in hand: no pass above what the first one left.
+        let mut finer = j.clone();
+        if let TurnOperation::Rough {
+            depth_of_cut_mm,
+            allowance_mm,
+            ..
+        } = &mut finer.operations[2]
+        {
+            *depth_of_cut_mm = 0.1;
+            *allowance_mm = 0.1;
+        }
+        let plan = self::plan(&finer).unwrap();
+        let cuts = tips(&plan, "rough_again", MoveKind::Cut);
+        assert!(!cuts.is_empty());
+        assert!(cuts.iter().all(|c| c[0][0] < 15.3), "{cuts:?}");
+    }
+
+    /// #461: a cone barrel (r 11 at z 0 to r 13.5 at z -50) with a round
+    /// groove of radius 1 centred at r 13, z -35 (its walls the arc, where
+    /// it meets the cone), faced and roughed with the shaft's insert, then
+    /// grooved with a full-radius blade 2 mm wide (nose radius 1) in one
+    /// plunge across z -34..-36 to r 12; `depth` the blade's.
+    fn full_radius_job(depth: f64) -> TurningJob {
+        let mut j = job();
+        // Where the cone (11 + 2.5 t, -50 t) meets the groove's circle.
+        let (c, rg): ([f64; 2], f64) = ([13., -35.], 1.);
+        let (p, d): ([f64; 2], [f64; 2]) = ([11., 0.], [2.5, -50.]);
+        let f = [p[0] - c[0], p[1] - c[1]];
+        let (a, b, cc) = (
+            d[0] * d[0] + d[1] * d[1],
+            2. * (f[0] * d[0] + f[1] * d[1]),
+            f[0] * f[0] + f[1] * f[1] - rg * rg,
+        );
+        let root = (b * b - 4. * a * cc).sqrt();
+        let at = |t: f64| [p[0] + d[0] * t, p[1] + d[1] * t];
+        let (front, back) = (at((-b - root) / (2. * a)), at((-b + root) / (2. * a)));
+        // The arc bulges toward the axis (clockwise going -z); the cone runs
+        // below the centre, so the arc is the chord's minor one.
+        let half = (front[0] - back[0]).hypot(front[1] - back[1]) / 2.;
+        let bulge = -(2. * (half / rg).asin() / 4.).tan();
+        j.part.points = vec![
+            [0., 0., 0.],
+            [11., 0., 0.],
+            [front[0], front[1], bulge],
+            [back[0], back[1], 0.],
+            [13.5, -50., 0.],
+        ];
+        // Roughed with a 0.4 mm nose: its path (nose and allowance, 0.7 mm off
+        // the profile) passes over the groove's 1 mm arc.
+        j.tools[0].tool = test_tool(
+            "cnmg".into(),
+            Insert::iso_turning(80., 95., 12., 0.4).unwrap(),
+            0.4,
+            TurnSide::Outer,
+            Hand::Right,
+            20.,
+            100.,
+            0.,
+        );
+        j.chuck_z_mm = -55.;
+        j.stock.z_min_mm = -70.;
+        j.stock.outer_radius_mm = 15.;
+        j.tools.push(TurnToolSetting {
+            tool: test_tool(
+                "full_r".into(),
+                Insert::Groove {
+                    width_mm: 2.,
+                    depth_mm: depth,
+                },
+                1.,
+                TurnSide::Outer,
+                Hand::Right,
+                2.,
+                60.,
+                0.,
+            ),
+            number: 2,
+            offset: 2,
+            carriage_to_tip_mm: None,
+        });
+        j.operations.truncate(2); // face, rough
+        j.operations.push(TurnOperation::Groove {
+            id: "groove".into(),
+            tool: "full_r".into(),
+            z_from_mm: -34.,
+            z_to_mm: -36.,
+            bottom_radius_mm: 12.,
+            peck_mm: None,
+            overlap_mm: 0.2,
+            feed_mm_rev: 0.04,
+            rpm: 800.,
+            surface_speed_m_min: None,
+        });
+        j
+    }
+
+    #[test]
+    fn a_full_radius_blade_plunges_a_round_groove_once() {
+        let j = full_radius_job(5.);
+        // The groove's arc: the cone meets it at z -34.045 and -35.980 (a
+        // groove 1.934 mm wide, narrower than the blade).
+        let [front, back] = [j.part.points[2], j.part.points[3]];
+        assert!((front[1] + 34.045_35).abs() < 1e-4 && (back[1] + 35.979_59).abs() < 1e-4);
+        let plan = plan(&j).unwrap();
+        assert_eq!(plan.reports[2].passes, 1);
+        // One plunge: the nose's centre straight down to r 13 at z -35 (the
+        // controlled point is the leading imaginary tip, a nose radius off).
+        let cuts: Vec<[f64; 3]> = plan
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Motion { motion }
+                    if motion.operation == "groove" && motion.kind != MoveKind::Rapid =>
+                {
+                    match motion.curve {
+                        Curve::Line { end, .. } => Some(end),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        let deepest = cuts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        assert!((deepest - 12.).abs() < 1e-9, "{cuts:?}");
+        assert!(cuts.iter().all(|p| (p[2] + 36.).abs() < 1e-9), "{cuts:?}");
+        // The stock in the groove is the arc's: in each bin the radius lies
+        // between the circle's lowest and highest there.
+        let below = |z: f64| 13. - (1. - (z + 35f64).powi(2)).max(0.).sqrt();
+        let mut checked = 0;
+        for (i, cell) in plan.stock.cells().iter().enumerate() {
+            let [z0, z1] = plan.stock.bin(i);
+            if z0 >= -35.75 && z1 <= -34.25 {
+                // (The bins end at z -35, the arc's lowest point.)
+                let (lo, hi) = (below(z0).min(below(z1)), below(z0).max(below(z1)));
+                assert!(
+                    cell.outer.upper_mm <= hi + 1e-6 && cell.outer.lower_mm >= lo - 1e-6,
+                    "bin {z0}..{z1}: {:?}, arc {lo}..{hi}",
+                    cell.outer
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 6);
+        // Nothing of the part cut, and the plan replays move for move.
+        let report = material_report(&j, &plan.stock).unwrap();
+        assert_eq!(report["gouge"]["definite_cells"], 0, "{report}");
+        let mut replay = TurnReplay::new(j.clone()).unwrap();
+        let mut stock = TurnStock::new(j.stock.clone()).unwrap();
+        for e in &plan.events {
+            if let Event::Motion { motion } = e {
+                let d = replay.motion(motion).unwrap();
+                stock.apply_move(&d.changes, &d.rings).unwrap();
+            }
+        }
+        assert_eq!(stock.cells(), plan.stock.cells());
+        // A full-radius blade 0.1 mm off the arc's centre cuts the part.
+        let mut off = j.clone();
+        if let TurnOperation::Groove {
+            z_from_mm, z_to_mm, ..
+        } = &mut off.operations[2]
+        {
+            (*z_from_mm, *z_to_mm) = (-33.9, -35.9);
+        }
+        assert!(
+            plan_err(&off).contains("into the part"),
+            "{}",
+            plan_err(&off)
+        );
+        // Its nose follows no arc: a blade's moves are lines.
+        let geom = tool_geometry(&j.tools[1].tool, ControlledPoint::Tip).unwrap();
+        assert!(geom.groove && geom.blade == 0.);
+    }
+
+    #[test]
+    fn a_full_radius_blade_parts_off() {
+        // Deeper than the stock's radius, so it reaches the axis; parting off
+        // after the roughing (the groove left to the test above).
+        let mut j = full_radius_job(22.);
+        j.operations.truncate(2);
+        j.operations.push(TurnOperation::PartOff {
+            id: "part_off".into(),
+            tool: "full_r".into(),
+            z_mm: -50.,
+            peck_mm: None,
+            feed_mm_rev: 0.04,
+            rpm: 800.,
+            surface_speed_m_min: None,
+        });
+        let plan = plan(&j).unwrap();
+        assert_eq!(plan.reports[2].passes, 1);
+        for (i, c) in plan.stock.cells().iter().enumerate() {
+            let [z0, z1] = plan.stock.bin(i);
+            if z0 >= -52. && z1 <= -50. {
+                assert_eq!(c.outer.upper_mm, 0., "parted {z0}");
+            }
+        }
+        let report = material_report(&j, &plan.stock).unwrap();
+        assert_eq!(report["gouge"]["definite_cells"], 0, "{report}");
+    }
+
     #[test]
     fn single_point_threading() {
         let mut j = job();
@@ -5963,6 +7418,21 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         });
         let plan = plan(&j).unwrap();
         assert_eq!(plan.reports[1].passes, 2); // a 3 mm ring, a 2 mm blade
+        // #468: the bar's end (z 2) was faced to z 0. Each plunge feeds from
+        // one clearance in front of the face in hand, and its pecks count
+        // from that face: every one ends in the material (before, they
+        // counted from the clearance in front of the bar's end, and four
+        // of seven were in air).
+        let pecks = tips(&plan, "fg", MoveKind::Plunge);
+        assert_eq!(pecks.len(), 6, "{pecks:?}");
+        for plunge in pecks.chunks(3) {
+            assert!(
+                plunge[0][0][1] > 0. && plunge[0][0][1] <= j.clearance_mm + 1e-6,
+                "{pecks:?}"
+            );
+            let ends: Vec<f64> = plunge.iter().map(|p| p[1][1]).collect();
+            assert_eq!(ends, vec![-1., -2., -3.]);
+        }
         // The material check finds the groove cut (only its corner radii left).
         let grooves = |stock: &TurnStock| {
             material_report(&j, stock).unwrap()["findings"]
@@ -6148,7 +7618,11 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
     fn a_profile_the_insert_cannot_follow_is_refused() {
         let mut j = job();
         // A 60 degree back taper behind a shoulder: the 80 degree insert's
-        // trailing edge would cut it.
+        // trailing edge would cut it. The finish no longer follows it into
+        // the part (#458): it bridges the taper at the trailing edge's 5
+        // degrees. On the bar no rough has cleared, that bridge ends in
+        // standing stock and its exit leads with the insert's back: still
+        // refused, by that check.
         j.part.points = vec![
             [0., 0., 0.],
             [15., 0., 0.],
@@ -6159,7 +7633,10 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         j.operations.remove(1);
         j.operations.remove(0);
         let err = plan(&j).err().unwrap();
-        assert!(err.contains("into the part"), "{err}");
+        assert!(
+            err.starts_with("finish: the depth of cut reaches the insert's back"),
+            "{err}"
+        );
     }
 
     /// The shaft job turned with `insert` (nose radius `rn`) on camlib's

@@ -79,6 +79,7 @@ modules! {
     thermal,
     thermal_common_line,
     thermal_control,
+    thermal_lead_proof,
     thermal_mark,
     thread_mill,
     trace,
