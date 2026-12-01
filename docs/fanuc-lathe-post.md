@@ -85,8 +85,9 @@ rapid can take (see
 [The carriage kept within a stated bound](operations.md#the-carriage-kept-within-a-stated-bound)).
 Read back, any other block after the `T` word is refused.
 
-Arcs need exactly consistent words (`radius_tolerance_mm=0`): post with
-`LoweringOptions(native_arcs=True)` if an arc is refused (the arcs that
-cannot be written exactly at the machine's decimals become checked line
-segments), or `LoweringOptions()` for lines only. No controller
+Arcs need exactly consistent words (`radius_tolerance_mm=0`) within
+`min(machine.tolerance_mm, setup.tolerance_mm)`: an arc that cannot be written
+within that bound is refused at posting, or becomes checked line segments with
+`LoweringOptions(native_arcs=True)` (whose `chord_tolerance_mm` is capped to
+at most half that bound), or `LoweringOptions()` for lines only. No controller
 connection; verify on the machine before cutting.

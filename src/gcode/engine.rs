@@ -89,14 +89,41 @@ fn is_stop_or_off(events: &[Event]) -> bool {
 
 impl Engine {
     /// `PostEngine.begin`: the initialization blocks, checked.
+    ///
+    /// `setup_tolerance_mm`, when given (for turning setups, the setup's
+    /// `tolerance_mm`), bounds circular word selection and chord lowering to
+    /// `min(machine.tolerance_mm, setup_tolerance_mm)` without changing
+    /// `machine.tolerance_mm` for position matching, output comparison or
+    /// other machine checks.
     pub fn begin(
         header: &Program,
         machine: Machine,
         lowering: Option<LoweringOptions>,
+        setup_tolerance_mm: Option<f64>,
         run_id: String,
         cancel: &impl CancelSignal,
     ) -> Result<(Self, Output), String> {
         let m = &machine;
+        if let Some(t) = setup_tolerance_mm
+            && (!t.is_finite() || !(1e-9..=0.1).contains(&t))
+        {
+            return Err("setup_tolerance_mm must be finite and in 1e-9..=0.1".into());
+        }
+        let lowering = match lowering {
+            Some(mut options) => {
+                if let Some(setup) = setup_tolerance_mm
+                    && setup < m.tolerance_mm
+                {
+                    options.validate(m.tolerance_mm)?;
+                    let cap = setup / 2.;
+                    if options.chord_tolerance_mm > cap {
+                        options.chord_tolerance_mm = cap;
+                    }
+                }
+                Some(options)
+            }
+            None => None,
+        };
         if m.schedule_post_feeds {
             return Err(
                 "schedule_post_feeds is not supported by the Rust post yet: post without it, or with the Python post"
@@ -130,6 +157,7 @@ impl Engine {
         let mut decoder = Decoder::new(m, header.initial_position_mm, beams)?;
         decoder.set_probing_tools(&header.tools);
         post.geometry_tolerance_mm = header.tolerance_mm;
+        post.setup_tolerance_mm = setup_tolerance_mm;
         let lines = post.call(
             Hook::Begin {
                 tolerance_mm: header.tolerance_mm,

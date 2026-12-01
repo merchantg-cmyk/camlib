@@ -495,6 +495,7 @@ class PostedRun(RecordedRun):
         post=GCodePost,
         decoder=NativeGCodeDecoder,
         lowering=None,
+        setup_tolerance_mm=None,
         cancel_source=None,
         cancel=None,
         **options,
@@ -535,8 +536,26 @@ class PostedRun(RecordedRun):
             self._source_header = deepcopy(replace(program, events=()))
             run_id = options.pop('run_id', None) or uuid.uuid4().hex
             self._post_cancel = cancel if cancel is not None else Cancellation()
+            turning = options.get('turning')
+            if isinstance(turning, dict) and 'tolerance_mm' in turning:
+                turning_tol = turning['tolerance_mm']
+                if setup_tolerance_mm is None:
+                    setup_tolerance_mm = turning_tol
+                elif (
+                    isinstance(setup_tolerance_mm, bool)
+                    or not isinstance(setup_tolerance_mm, (int, float))
+                    or float(setup_tolerance_mm) != float(turning_tol)
+                ):
+                    raise ValueError(
+                        f'setup_tolerance_mm ({setup_tolerance_mm}) differs from the turning setup tolerance_mm '
+                        f'({turning_tol})'
+                    )
             self._engine = PostEngine(
-                deepcopy(machine), post or GCodePost, decoder=decoder or NativeGCodeDecoder, lowering=lowering
+                deepcopy(machine),
+                post or GCodePost,
+                decoder=decoder or NativeGCodeDecoder,
+                lowering=lowering,
+                setup_tolerance_mm=setup_tolerance_mm,
             )
             self._output_tolerance_mm = machine.tolerance_mm
             self._begin = self._engine.begin(self._source_header, run_id=run_id, cancel=self._post_cancel)

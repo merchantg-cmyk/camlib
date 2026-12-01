@@ -785,7 +785,7 @@ fn rust_engine_enforces_lathe_regroup_tip_travel() {
         let mut m = base_machine.clone();
         m.tip_travel_mm = travel;
         let (mut engine, first) =
-            crate::gcode::Engine::begin(&header, m, None, "lathe-travel".into(), &|| false)?;
+            crate::gcode::Engine::begin(&header, m, None, None, "lathe-travel".into(), &|| false)?;
         let mut lines: Vec<String> = first.chunk.lines.into_iter().map(|l| l.text).collect();
         let out = engine.consume(&program.events, &|| false)?;
         lines.extend(out.chunk.lines.into_iter().map(|l| l.text));

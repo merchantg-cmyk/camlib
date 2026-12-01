@@ -267,5 +267,238 @@ class TurningArcsTest(unittest.TestCase):
             self.assertGreaterEqual(strict, 1)
 
 
+# Exact SHA-256 of ROUNDED posted on main (507a56f) with setup tolerance 0.001
+# and machine tolerance 0.001 (machine tolerance no looser than setup's).
+ROUNDED_EQUAL_TOLERANCE_SHA256 = {
+    "fanuc_lathe_post": "6ba04fd4a5019abf4b15d48334ad4541a53e12b6b5ac3593c6b393a22e47a8ae",
+    "centroid_lathe_post": "71c109e173ebba1cd0d7f7eb62e36eade4f38c068aa2c3a257c60ba953be86c7",
+}
+
+
+class TurningSetupTolerancePostingTest(unittest.TestCase):
+    """#464: turning posting bounds arc words and chord lowering to
+    min(machine.tolerance_mm, setup.tolerance_mm) and refuses or lowers an arc
+    at posting instead of failing late at read-back."""
+
+    @staticmethod
+    def grooved_barrel(*, tolerance_mm=0.001):
+        """Cone r 14 -> r 11 over z 0 -> -75, an R1 groove at z -35; faced,
+        roughed and finished with an 80-degree insert in a 95-degree holder,
+        0.4 mm nose."""
+        import camlib
+
+        r34 = 14 - 3 * (34 / 75)
+        r36 = 14 - 3 * (36 / 75)
+        profile = ((0, 0, 0), (14, 0, 0), (r34, -34, -1.0), (r36, -36, 0), (11, -75, 0))
+        insert = camlib.TurningInsert.iso_code("CNMG120404", approach_angle_deg=95)
+        holder = camlib.TurningHolder.rectangle(
+            insert=insert,
+            nose_radius_mm=0.4,
+            side="outer",
+            width_mm=20,
+            length_mm=125,
+            offset_mm=0,
+            y_mm=(-20, 3),
+        )
+        cutter = camlib.TurningTool(
+            "t", insert=insert, side="outer", hand="right", holder=holder, seat=camlib.TurningSeat(0, 0)
+        )
+        stock = camlib.TurnStockSpec(-80, 2, 16)
+        return job(
+            stock=stock,
+            profile=profile,
+            chuck_z_mm=-80,
+            tolerance_mm=tolerance_mm,
+            tools=(camlib.TurnToolSetting(cutter, 1, 1),),
+            operations=(
+                camlib.TurnFace("face", "t", 0, stepdown_mm=1, feed_mm_rev=0.15, rpm=1200),
+                camlib.TurnRough("rough", "t", depth_of_cut_mm=1.5, allowance_mm=0.3, feed_mm_rev=0.2, rpm=1200),
+                camlib.TurnFinish("finish", "t", feed_mm_rev=0.1, rpm=1500),
+            ),
+            initial_position_mm=(40, 30),
+        ).plan()
+
+    @staticmethod
+    def lathe_post(plan, name, *, output_units="mm", decimals=3, tolerance_mm=None):
+        from camlib.post import ToolSetting
+        from test_drill_cycles import example
+
+        module = example(name)
+        fanuc = "fanuc" in name
+        tools = tuple(
+            ToolSetting.for_tool(t, number=i, length_register=i, position_after_mm=plan.program.initial_position_mm)
+            for i, t in enumerate(plan.program.tools, 1)
+        )
+        extra = dict(program_number=1001) if fanuc else {}
+        if tolerance_mm is not None:
+            extra["tolerance_mm"] = tolerance_mm
+        machine = module.define_machine(
+            "Lathe",
+            tools,
+            output_units=output_units,
+            decimals=decimals,
+            max_feed_mm_min=5000,
+            arcs=True,
+            helices=False,
+            max_sweep_rad=math.tau,
+            max_tool_number=12,
+            max_length_register=12,
+            tool_changes=True,
+            flood=True,
+            mist=False,
+            rapid_mm_min=8000,
+            max_spindle_rpm=4000,
+            **extra,
+        )
+        post = module.FanucLathePost if fanuc else module.CentroidLathePost
+        decoder = module.FanucLatheDecoder if fanuc else module.CentroidLatheDecoder
+        return machine, post, decoder
+
+    def test_grooved_barrel_front_corner_refused_at_posting_without_lowering(self):
+        # Default machine tolerance_mm (0.01) is looser than setup 0.001 mm.
+        # Without lowering, the front-corner arc (13.6, 0, 0) -> (14.0, 0, -0.416)
+        # has no consistent words within 0.001 mm and is refused at posting by
+        # name (not later at read-back).
+        plan = self.grooved_barrel(tolerance_mm=0.001)
+        for name in ("fanuc_lathe_post", "centroid_lathe_post"):
+            machine, post, decoder = self.lathe_post(plan, name)
+            self.assertEqual(machine.tolerance_mm, 0.01)
+            with self.subTest(post=name):
+                with self.assertRaises(Exception) as refused:
+                    plan.job.post_nc("lathe", machine=machine, post=post, decoder=decoder, accept={"unchecked_machine"})
+                message = str(refused.exception)
+                self.assertIn("Arc (13.6, 0.0, 0.0)", message)
+                self.assertIn("setup's tolerance_mm (0.001 mm)", message)
+                self.assertIn("LoweringOptions(native_arcs=True)", message)
+                self.assertIn("Machine(decimals=4)", message)
+                self.assertIn("larger setup tolerance_mm", message)
+                self.assertNotIn("in the program as it was read back", message)
+
+    def test_grooved_barrel_posts_and_reads_back_clean_with_native_arcs_lowering(self):
+        # Both FANUC and Centroid (comment 1) at 3 decimals mm with default
+        # machine tolerance_mm (0.01) and LoweringOptions(native_arcs=True):
+        # chord_tolerance_mm (default 0.0025) is capped to min(0.01, 0.001)/2
+        # = 0.0005, the front-corner arc lowers to checked chords, and the
+        # read-back passes clean.
+        plan = self.grooved_barrel(tolerance_mm=0.001)
+        for name in ("fanuc_lathe_post", "centroid_lathe_post"):
+            machine, post, decoder = self.lathe_post(plan, name)
+            self.assertEqual(machine.tolerance_mm, 0.01)
+            with self.subTest(post=name):
+                with plan.job.post(
+                    "lathe",
+                    machine=machine,
+                    post=post,
+                    decoder=decoder,
+                    lowering=LoweringOptions(native_arcs=True),
+                ) as run:
+                    report = run.export(accept={"unchecked_machine"})
+                    manifest = run.posting_manifest()
+                    status = run.posting_status()
+                self.assertEqual(manifest["lowering_policy"]["chord_tolerance_mm"], 0.0005)
+                self.assertGreaterEqual(status["arc_output"]["lines_precision"], 1)
+                self.assertEqual(report["material"]["gouge"]["assessment"], "within_tolerance")
+                self.assertEqual(report["findings"], ())
+                self.assertTrue(report["text"])
+
+        # Inch at 4 decimals: setup 0.0015, machine 0.0022 (chord capped to
+        # 0.00075 when caller asks for 0.001, kept at 0.0005 when tighter).
+        inch_plan = self.grooved_barrel(tolerance_mm=0.0015)
+        for name in ("fanuc_lathe_post", "centroid_lathe_post"):
+            machine, post, decoder = self.lathe_post(
+                inch_plan, name, output_units="inch", decimals=4, tolerance_mm=0.0022
+            )
+            for asked, expected in ((0.001, 0.00075), (0.0005, 0.0005)):
+                with self.subTest(post=name, chord_tolerance_mm=asked):
+                    with inch_plan.job.post(
+                        "lathe",
+                        machine=machine,
+                        post=post,
+                        decoder=decoder,
+                        lowering=LoweringOptions(native_arcs=True, chord_tolerance_mm=asked),
+                    ) as run:
+                        report = run.export(accept={"unchecked_machine"})
+                        manifest = run.posting_manifest()
+                    self.assertEqual(manifest["lowering_policy"]["chord_tolerance_mm"], expected)
+                    self.assertEqual(report["material"]["gouge"]["assessment"], "within_tolerance")
+                    self.assertEqual(report["findings"], ())
+
+    def test_machine_tolerance_no_looser_than_setup_is_byte_identical_to_main(self):
+        import hashlib
+        from camlib.post import post_program
+
+        plan = job(profile=ROUNDED, tolerance_mm=0.001).plan()
+        for name in ("fanuc_lathe_post", "centroid_lathe_post"):
+            machine, post, decoder = self.lathe_post(plan, name, tolerance_mm=0.001)
+            with self.subTest(post=name):
+                released = plan.job.post_nc(
+                    "lathe", machine=machine, post=post, decoder=decoder, accept={"unchecked_machine"}
+                ).text
+                self.assertEqual(
+                    hashlib.sha256(released.encode()).hexdigest(),
+                    ROUNDED_EQUAL_TOLERANCE_SHA256[name],
+                )
+                bare = "".join(c.text for c in post_program(plan.program, machine, post=post, decoder=decoder))
+                equal = "".join(
+                    c.text
+                    for c in post_program(plan.program, machine, post=post, decoder=decoder, setup_tolerance_mm=0.001)
+                )
+                looser = "".join(
+                    c.text
+                    for c in post_program(plan.program, machine, post=post, decoder=decoder, setup_tolerance_mm=0.01)
+                )
+                self.assertEqual(equal, bare)
+                self.assertEqual(looser, bare)
+
+    def test_setup_tolerance_validation_and_chord_rules(self):
+        from dataclasses import replace
+        from camlib.post import post_program
+        from camlib.posted import PostedRun
+
+        plan = self.grooved_barrel(tolerance_mm=0.001)
+        machine, post, decoder = self.lathe_post(plan, "fanuc_lathe_post")
+        for bad in (0, -0.001, float("nan"), float("inf"), 0.5, True):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "setup_tolerance_mm"):
+                list(post_program(plan.program, machine, post=post, decoder=decoder, setup_tolerance_mm=bad))
+        # A chord tolerance exceeding machine.tolerance_mm / 2 is still refused
+        # even when setup_tolerance_mm is tighter than machine.tolerance_mm.
+        with self.assertRaisesRegex(ValueError, "at most half the output tolerance_mm"):
+            list(
+                post_program(
+                    plan.program,
+                    machine,
+                    post=post,
+                    decoder=decoder,
+                    lowering=LoweringOptions(native_arcs=True, chord_tolerance_mm=0.006),
+                    setup_tolerance_mm=0.001,
+                )
+            )
+        # A tighter caller chord tolerance is preserved, not widened to setup/2.
+        chunks = list(
+            post_program(
+                plan.program,
+                machine,
+                post=post,
+                decoder=decoder,
+                lowering=LoweringOptions(native_arcs=True, chord_tolerance_mm=0.0002),
+                setup_tolerance_mm=0.001,
+            )
+        )
+        self.assertEqual(chunks[0].data["lowering_policy"]["chord_tolerance_mm"], 0.0002)
+        # PostedRun refuses an explicit setup_tolerance_mm that disagrees with turning.
+        config = plan.job.compile().setup("lathe").config
+        with self.assertRaisesRegex(ValueError, "differs from the turning setup"):
+            PostedRun(
+                replace(plan.program, revision=config["revision"]),
+                machine=machine,
+                stock=config["stock"],
+                post=post,
+                decoder=decoder,
+                sweep=config["sweep"],
+                turning=config["turning"],
+                setup_tolerance_mm=0.002,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

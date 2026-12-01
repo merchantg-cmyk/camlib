@@ -56,6 +56,9 @@ pub struct DefaultPost {
     modal: BTreeMap<&'static str, String>,
     /// The program's geometry tolerance (circular word selection budget).
     pub geometry_tolerance_mm: f64,
+    /// Optional setup tolerance in mm (for turning setups, `TurningJob::tolerance_mm`).
+    /// Bounds circular word selection to `min(machine.tolerance_mm, setup_tolerance_mm)`.
+    pub setup_tolerance_mm: Option<f64>,
     /// The decoded controller position before the event being written.
     pub position_mm: Option<Vec3>,
     /// The source event a (possibly lowered) motion was taken from.
@@ -223,6 +226,7 @@ impl DefaultPost {
             limit: 8,
             modal: BTreeMap::new(),
             geometry_tolerance_mm: 1e-6,
+            setup_tolerance_mm: None,
             position_mm: None,
             source_event: None,
             operation: None,
@@ -1745,13 +1749,16 @@ impl DefaultPost {
             .position_mm
             .ok_or("arc without a decoded start position")?;
         let m = &self.machine;
+        let tolerance = self
+            .setup_tolerance_mm
+            .map_or(m.tolerance_mm, |s| m.tolerance_mm.min(s));
         crate::post_rounding::circular_words(
             curve,
             position,
             m.unit(),
             m.decimals as usize,
             self.geometry_tolerance_mm,
-            m.tolerance_mm,
+            tolerance,
             crate::post_rounding::RadiusTolerance {
                 absolute_mm: m.dialect.radius_tolerance_mm,
                 relative: m.dialect.radius_relative_tolerance,
@@ -1760,14 +1767,28 @@ impl DefaultPost {
             m.max_sweep_rad,
         )
         .map_err(|error| {
-            format!(
-                "{error}. Arc {:?} -> {:?} cannot be written as G2/G3 at {} decimals ({}). Use lowering with native_arcs=true to emit checked line segments for only such arcs, or a machine with decimals {} if the controller accepts that precision.",
-                curve.start(),
-                curve.end(),
-                m.decimals,
-                m.output_units,
-                m.decimals + 1
-            )
+            if let Some(setup) = self.setup_tolerance_mm
+                && setup < m.tolerance_mm
+            {
+                format!(
+                    "{error}. Arc {:?} -> {:?} cannot be written as G2/G3 within the setup's tolerance_mm ({} mm) at {} decimals ({}). Use lowering with native_arcs=true to emit checked line segments for only such arcs, a machine with decimals {} if the controller accepts that precision, or a larger setup tolerance_mm.",
+                    curve.start(),
+                    curve.end(),
+                    format_g(setup),
+                    m.decimals,
+                    m.output_units,
+                    m.decimals + 1
+                )
+            } else {
+                format!(
+                    "{error}. Arc {:?} -> {:?} cannot be written as G2/G3 at {} decimals ({}). Use lowering with native_arcs=true to emit checked line segments for only such arcs, or a machine with decimals {} if the controller accepts that precision.",
+                    curve.start(),
+                    curve.end(),
+                    m.decimals,
+                    m.output_units,
+                    m.decimals + 1
+                )
+            }
         })
     }
 

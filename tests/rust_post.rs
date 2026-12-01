@@ -608,3 +608,112 @@ fn a_t_word_within_a_stated_bound_must_be_followed_by_its_regroup_rapid() {
             .contains("two finite distances")
     );
 }
+
+#[test]
+fn setup_tolerance_bounds_arc_words_and_chord_lowering() {
+    // #464: a turning arc (the front corner of the grooved barrel) has exact
+    // 3-decimal diameter words within the machine's 0.01 mm tolerance, but
+    // none within a 0.001 mm setup tolerance. setup_tolerance_mm bounds both
+    // circular_words and chord lowering to min(machine.tolerance_mm, setup).
+    let mut input: Value = serde_json::from_str(LATHE_REGROUP).unwrap();
+    input["machine"]["tool_change_position_mode"] = "table".into();
+    input["machine"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tool_change_tip_within_mm");
+    input["machine"]["decimals"] = 3.into();
+    input["machine"]["tolerance_mm"] = 0.01.into();
+    input["machine"]["dialect"]["radius_tolerance_mm"] = 0.0.into();
+    input["machine"]["tools"] = serde_json::json!([
+        {
+            "tool": "t1",
+            "number": 1,
+            "length_register": 1,
+            "gauge_length_mm": 60.0,
+            "position_after_mm": [40.0, 0.0, 30.0],
+            "diameter_register": null
+        }
+    ]);
+    let tool = input["program"]["tools"][0].clone();
+    let end = [13.999680383488716, 0.0, -0.41598721533954863];
+    input["program"] = serde_json::json!({
+        "version": 1,
+        "id": "lathe-arc-tol",
+        "revision": "r1",
+        "units": "mm",
+        "tolerance_mm": 1e-5,
+        "frame": input["program"]["frame"],
+        "initial_position_mm": [40.0, 0.0, 30.0],
+        "tools": [tool],
+        "events": [
+            {"kind": "work_offset", "number": 1},
+            {"kind": "tool_change", "tool": "t1", "number": 1, "length_register": 1, "position_after_mm": [40.0, 0.0, 30.0]},
+            {"kind": "spindle", "rpm": 1500.0, "direction": "cw"},
+            {"kind": "coolant", "mode": "flood"},
+            {"kind": "motion", "motion": {"id": 1, "operation": "finish", "tool": "t1", "curve": {"kind": "line", "start": [40.0, 0.0, 30.0], "end": [13.6, 0.0, 0.0]}, "feed_mm_min": null, "kind": "rapid"}},
+            {"kind": "motion", "motion": {"id": 2, "operation": "finish", "tool": "t1", "curve": {"kind": "arc", "start": [13.6, 0.0, 0.0], "end": end, "center": [13.6, 0.0, -0.4], "sweep_rad": 1.6107750139181867, "plane": "xz"}, "feed_mm_min": 150.0, "kind": "cut"}},
+            {"kind": "motion", "motion": {"id": 3, "operation": "finish", "tool": "t1", "curve": {"kind": "line", "start": end, "end": [40.0, 0.0, 30.0]}, "feed_mm_min": null, "kind": "rapid"}},
+            {"kind": "spindle", "rpm": 0.0, "direction": "cw"},
+            {"kind": "coolant", "mode": "off"}
+        ]
+    });
+    let cancel = AtomicBool::new(false);
+    let run = |v: &Value| camlib::gcode::post_program(&v.to_string(), &cancel);
+
+    // Without setup_tolerance_mm (or with setup >= machine), the arc is written
+    // as G3 and output is byte-identical.
+    let bare: Value = serde_json::from_str(&run(&input).unwrap()).unwrap();
+    let bare_nc = bare["program"].as_str().unwrap();
+    assert!(bare_nc.contains("G3 X28.004 Z-0.416"), "{bare_nc}");
+    for tol in [0.01, 0.02] {
+        let mut same = input.clone();
+        same["setup_tolerance_mm"] = tol.into();
+        let out: Value = serde_json::from_str(&run(&same).unwrap()).unwrap();
+        assert_eq!(out["program"].as_str().unwrap(), bare_nc);
+    }
+
+    // With setup_tolerance_mm = 0.001 and no lowering: refused at posting by name.
+    let mut tight = input.clone();
+    tight["setup_tolerance_mm"] = 0.001.into();
+    let error = run(&tight).unwrap_err();
+    assert!(
+        error.contains("setup's tolerance_mm (0.001 mm)")
+            && error.contains("native_arcs=true")
+            && error.contains("decimals 4")
+            && error.contains("larger setup tolerance_mm"),
+        "{error}"
+    );
+
+    // With native_arcs lowering (default chord_tolerance_mm 0.0025): the arc is
+    // lowered to checked lines and chord_tolerance_mm is capped to 0.0005.
+    let mut lowered = tight.clone();
+    lowered["lowering"] = serde_json::json!({
+        "chord_tolerance_mm": 0.0025,
+        "max_segments_per_source": 1_000_000,
+        "max_total_segments": 10_000_000,
+        "native_arcs": true
+    });
+    let out: Value = serde_json::from_str(&run(&lowered).unwrap()).unwrap();
+    assert_eq!(out["arc_output"]["lines_precision"], 1);
+    assert_eq!(out["arc_output"]["native"], 0);
+    assert_eq!(
+        out["chunks"][0]["lowering_policy"]["chord_tolerance_mm"],
+        0.0005
+    );
+    assert!(!out["program"].as_str().unwrap().contains("G3 "));
+
+    // Invalid setup_tolerance_mm or chord_tolerance_mm > machine.tolerance_mm / 2 is refused.
+    for bad in [0.0, -0.001, 0.5] {
+        let mut invalid = input.clone();
+        invalid["setup_tolerance_mm"] = bad.into();
+        let err = run(&invalid).unwrap_err();
+        assert!(err.contains("setup_tolerance_mm"), "{err}");
+    }
+    let mut bad_chord = lowered.clone();
+    bad_chord["lowering"]["chord_tolerance_mm"] = 0.006.into();
+    let err = run(&bad_chord).unwrap_err();
+    assert!(
+        err.contains("at most half the output tolerance_mm"),
+        "{err}"
+    );
+}

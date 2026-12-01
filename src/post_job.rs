@@ -169,6 +169,7 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
         &header,
         machine.clone(),
         input.lowering,
+        manifest.turning.as_ref().map(|t| t.tolerance_mm),
         run_id.clone(),
         cancel,
     )?;

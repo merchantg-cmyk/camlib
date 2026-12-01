@@ -481,7 +481,7 @@ def lathe_regroup():
     return program, machine
 
 
-def rust_program(program, machine, lowering=None):
+def rust_program(program, machine, lowering=None, setup_tolerance_mm=None):
     data = dict(program=program.to_dict(), machine=machine.to_dict())
     if lowering is not None:
         data["lowering"] = dict(
@@ -490,15 +490,20 @@ def rust_program(program, machine, lowering=None):
             max_total_segments=lowering.max_total_segments,
             native_arcs=lowering.native_arcs,
         )
+    if setup_tolerance_mm is not None:
+        data["setup_tolerance_mm"] = setup_tolerance_mm
     return json.loads(native.post_program(json.dumps(data)))
 
 
 class RustPostEventsTest(unittest.TestCase):
     """Explicit programs (post_program): hooks a milling job does not reach."""
 
-    def assert_same(self, program, machine, lowering=None):
-        python = "".join(chunk.text for chunk in post_program(program, machine, lowering=lowering))
-        rust = rust_program(program, machine, lowering)
+    def assert_same(self, program, machine, lowering=None, setup_tolerance_mm=None):
+        python = "".join(
+            chunk.text
+            for chunk in post_program(program, machine, lowering=lowering, setup_tolerance_mm=setup_tolerance_mm)
+        )
+        rust = rust_program(program, machine, lowering, setup_tolerance_mm)
         self.assertEqual(rust["program"], python)
         return rust["program"]
 
@@ -719,6 +724,64 @@ class RustPostEventsTest(unittest.TestCase):
         exact = replace(machine, tools=tools, tool_change_tip_within_mm=None)
         text = self.assert_same(program, exact).splitlines()
         self.assertEqual(text[text.index("T0404") + 1], "M3 S600")
+
+    def test_setup_tolerance_matches_between_python_and_rust_posts(self):
+        """#464: setup_tolerance_mm bounds arc words and chord lowering to
+        min(machine.tolerance_mm, setup_tolerance_mm) identically in Python and Rust."""
+        from test_post import fixture
+
+        p, _ = fixture()
+        t = p.tools[0]
+        start = (40.0, 0.0, 30.0)
+        # The front-corner arc of the #464 grooved barrel: has exact words at
+        # 3 decimals within 0.01 mm (machine default) but none within 0.001 mm.
+        arc = Arc(
+            (13.6, 0.0, 0.0),
+            (13.999680383488716, 0.0, -0.41598721533954863),
+            (13.6, 0.0, -0.4),
+            1.6107750139181867,
+            "xz",
+        )
+        events = (
+            WorkOffset(1),
+            ToolChange("t1", 1, 1, start),
+            Spindle(1500, "cw"),
+            Coolant("flood"),
+            Motion(1, "finish", "t1", Line(start, (13.6, 0.0, 0.0)), None, "rapid"),
+            Motion(2, "finish", "t1", arc, 150.0, "cut"),
+            Motion(3, "finish", "t1", Line(arc.end, start), None, "rapid"),
+            Spindle(0),
+            Coolant("off"),
+        )
+        program = Program(p.id, p.revision, p.tools, start, events, tolerance_mm=p.tolerance_mm)
+        dialect = GCodeDialect.linuxcnc(
+            x_diameter=True, tool_change="lathe_t", compensation_register=False, radius_tolerance_mm=0
+        ).with_commands(lathe_diameter_mode="G7", tool_change=None, length_on=None)
+        machine = mill(
+            (ToolSetting.for_tool(t, number=1, length_register=1, position_after_mm=start),),
+            dialect=dialect,
+            planes=("xz",),
+            decimals=3,
+            tolerance_mm=0.01,
+        )
+        # Machine tolerance <= setup tolerance: identical to no setup tolerance.
+        bare = self.assert_same(program, machine)
+        self.assertEqual(self.assert_same(program, machine, setup_tolerance_mm=0.01), bare)
+        self.assertEqual(self.assert_same(program, machine, setup_tolerance_mm=0.02), bare)
+        # Tighter setup tolerance without lowering: both posts refuse at posting.
+        with self.assertRaisesRegex(ValueError, r"setup's tolerance_mm \(0\.001 mm\)"):
+            list(post_program(program, machine, setup_tolerance_mm=0.001))
+        with self.assertRaisesRegex(ValueError, r"setup's tolerance_mm \(0\.001 mm\)"):
+            rust_program(program, machine, setup_tolerance_mm=0.001)
+        # With native_arcs lowering: both lower the arc with chord tolerance
+        # capped to 0.0005 and produce byte-identical NC.
+        lowered_opt = LoweringOptions(native_arcs=True)
+        py_chunks = list(post_program(program, machine, lowering=lowered_opt, setup_tolerance_mm=0.001))
+        rs = rust_program(program, machine, lowering=lowered_opt, setup_tolerance_mm=0.001)
+        self.assertEqual(rs["program"], "".join(c.text for c in py_chunks))
+        self.assertEqual(py_chunks[0].data["lowering_policy"]["chord_tolerance_mm"], 0.0005)
+        self.assertEqual(rs["chunks"][0]["lowering_policy"]["chord_tolerance_mm"], 0.0005)
+        self.assertEqual(rs["arc_output"]["lines_precision"], 1)
 
 
 if __name__ == "__main__":

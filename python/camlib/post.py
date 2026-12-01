@@ -186,8 +186,14 @@ def post_events(
     run_id=None,
     post=None,
     decoder=None,
+    setup_tolerance_mm=None,
 ):
     """Yield checked attributed chunks while an ordinary Python event iterator runs.
+
+    ``setup_tolerance_mm``, when given (for turning setups, ``TurningSetup.tolerance_mm``),
+    bounds circular word selection and chord lowering to
+    ``min(machine.tolerance_mm, setup_tolerance_mm)`` without changing
+    ``machine.tolerance_mm`` for other checks.
 
     A failure leaves only a partial prefix; completion requires the finish chunk.
     Cancellation is observed before begin and inside each native event/batch.
@@ -203,10 +209,21 @@ def post_events(
         cancel=cancel,
         run_id=run_id,
         lowering=lowering,
+        setup_tolerance_mm=setup_tolerance_mm,
     )
 
 
-def post_program(program, machine, *, cancel=None, lowering=None, run_id=None, post=None, decoder=None):
+def post_program(
+    program,
+    machine,
+    *,
+    cancel=None,
+    lowering=None,
+    run_id=None,
+    post=None,
+    decoder=None,
+    setup_tolerance_mm=None,
+):
     return post_events(
         program,
         program.events,
@@ -216,6 +233,7 @@ def post_program(program, machine, *, cancel=None, lowering=None, run_id=None, p
         run_id=run_id,
         post=post,
         decoder=decoder,
+        setup_tolerance_mm=setup_tolerance_mm,
     )
 
 

@@ -34,6 +34,12 @@ pub struct ProgramInput {
     pub machine: serde_json::Value,
     #[serde(default)]
     pub lowering: Option<LoweringOptions>,
+    /// Optional setup tolerance in mm (for turning setups, the setup's
+    /// `tolerance_mm`): bounds circular word selection and chord lowering to
+    /// `min(machine.tolerance_mm, setup_tolerance_mm)` without changing
+    /// `machine.tolerance_mm` for other checks.
+    #[serde(default)]
+    pub setup_tolerance_mm: Option<f64>,
     #[serde(default)]
     pub run_id: Option<String>,
 }
@@ -57,7 +63,14 @@ pub fn post_program(input: &str, cancel: &impl CancelSignal) -> Result<String, S
             &format!("{:x}", Sha256::digest(input.as_bytes()))[..32]
         )
     });
-    let (mut engine, first) = Engine::begin(&header, machine, parsed.lowering, run_id, cancel)?;
+    let (mut engine, first) = Engine::begin(
+        &header,
+        machine,
+        parsed.lowering,
+        parsed.setup_tolerance_mm,
+        run_id,
+        cancel,
+    )?;
     let mut chunks = vec![first];
     engine.consume_events(events, cancel, |o| {
         chunks.push(o);

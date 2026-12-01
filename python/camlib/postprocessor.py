@@ -1181,6 +1181,10 @@ class PostProcessor(_TransactionCopy):
 
     def __init__(self, machine):
         self.machine = machine
+        # Optional setup tolerance in mm (set by PostEngine.begin when given,
+        # e.g. TurningSetup.tolerance_mm): bounds circular word selection to
+        # min(machine.tolerance_mm, setup_tolerance_mm).
+        self.setup_tolerance_mm = None
         self._lines = []
         self._limit = 8
         self._modal = {}
@@ -2206,10 +2210,13 @@ class GCodePost(PostProcessor):
         """The endpoint and IJK values the standard formatter can write for
         ``curve`` from the current position with start and end radius
         consistent within the dialect's radius tolerance (exactly, at 0), and
-        the written arc within the posting tolerance of ``curve``. Raises
-        ``ValueError`` naming the arc when no such words exist at the
-        machine's decimals. Only valid for a formatter that writes these
+        the written arc within ``min(machine.tolerance_mm, setup_tolerance_mm)``
+        of ``curve`` (or ``machine.tolerance_mm`` when ``setup_tolerance_mm``
+        is None). Raises ``ValueError`` naming the arc when no such words exist
+        at the machine's decimals. Only valid for a formatter that writes these
         values as the standard one does."""
+        setup = getattr(self, 'setup_tolerance_mm', None)
+        tolerance = self.machine.tolerance_mm if setup is None else min(self.machine.tolerance_mm, setup)
         try:
             end, offsets = native.round_circular_words(
                 _json(curve.to_dict()),
@@ -2217,13 +2224,22 @@ class GCodePost(PostProcessor):
                 25.4 if self.machine.output_units == 'inch' else 1,
                 self.machine.decimals,
                 self.geometry_tolerance_mm,
-                self.machine.tolerance_mm,
+                tolerance,
                 self.machine.dialect.radius_tolerance_mm,
                 self.machine.dialect.radius_relative_tolerance,
                 self.machine.max_sweep_rad,
                 self.machine.dialect.arc_word_mismatch_mm,
             )
         except ValueError as error:
+            if setup is not None and setup < self.machine.tolerance_mm:
+                raise ValueError(
+                    f'{error}. Arc {curve.start} -> {curve.end} cannot be written as G2/G3 within '
+                    f"the setup's tolerance_mm ({setup:g} mm) at {self.machine.decimals} decimals "
+                    f'({self.machine.output_units}). Use lowering=LoweringOptions(native_arcs=True) '
+                    f'to emit checked line segments for only such arcs, '
+                    f'Machine(decimals={self.machine.decimals + 1}) if the controller accepts that '
+                    f'precision, or a larger setup tolerance_mm.'
+                ) from error
             raise ValueError(
                 f'{error}. Arc {curve.start} -> {curve.end} cannot be written as G2/G3 at '
                 f'{self.machine.decimals} decimals ({self.machine.output_units}). Use '
@@ -3931,12 +3947,31 @@ def _control_start(event):
     )
 
 
-class PostEngine:
-    """Owns one run, bounded atomic batches and separately owned post/decoder state."""
+def _setup_tolerance(value):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError('setup_tolerance_mm must be finite and in 1e-9..=0.1')
+    value = float(value)
+    if not math.isfinite(value) or not 1e-9 <= value <= 0.1:
+        raise ValueError('setup_tolerance_mm must be finite and in 1e-9..=0.1')
+    return value
 
-    def __init__(self, machine, post=GCodePost, *, decoder=NativeGCodeDecoder, lowering=None):
+
+class PostEngine:
+    """Owns one run, bounded atomic batches and separately owned post/decoder state.
+
+    ``setup_tolerance_mm``, when given (for turning setups, ``TurningSetup.tolerance_mm``),
+    bounds circular word selection and chord lowering to
+    ``min(machine.tolerance_mm, setup_tolerance_mm)`` without changing
+    ``machine.tolerance_mm`` for position matching, output comparison or other
+    machine checks.
+    """
+
+    def __init__(self, machine, post=GCodePost, *, decoder=NativeGCodeDecoder, lowering=None, setup_tolerance_mm=None):
         self.machine = machine
         self.lowering = lowering
+        self.setup_tolerance_mm = _setup_tolerance(setup_tolerance_mm)
         # Named pairs (including Haas NGC and Carvera) use the same contract
         # below; a declared machine never silently selects the default pair.
         # Started source events not yet fully checked, oldest first.
@@ -3979,6 +4014,19 @@ class PostEngine:
         post = deepcopy(self.post, _machine_memo(m))
         decoder = self.decoder_type(m, program)
         post.geometry_tolerance_mm = program.tolerance_mm
+        post.setup_tolerance_mm = self.setup_tolerance_mm
+        lowering = self.lowering
+        if lowering is not None and self.setup_tolerance_mm is not None and self.setup_tolerance_mm < m.tolerance_mm:
+            if (
+                isinstance(lowering.chord_tolerance_mm, bool)
+                or not isinstance(lowering.chord_tolerance_mm, (int, float))
+                or not math.isfinite(lowering.chord_tolerance_mm)
+                or not 0 < lowering.chord_tolerance_mm <= m.tolerance_mm / 2
+            ):
+                raise ValueError('chord_tolerance_mm must be positive and at most half the output tolerance_mm')
+            cap = self.setup_tolerance_mm / 2
+            if lowering.chord_tolerance_mm > cap:
+                lowering = replace(lowering, chord_tolerance_mm=cap)
         lines = post._call('on_begin', replace(program, events=()), limit=32)
         actions = decoder.read(lines)
         if decoder.ended or any(
@@ -4006,7 +4054,7 @@ class PostEngine:
             definition=definition,
             run_id=run_id or uuid.uuid4().hex,
             decoded_initial_position_mm=decoder.position,
-            lowering=asdict(self.lowering) if self.lowering is not None else None,
+            lowering=asdict(lowering) if lowering is not None else None,
         )
         for key in ('max_normal_accel_mm_s2', 'max_axis_feed_mm_min', 'gauge_travel_mm', 'tool_change_tip_within_mm'):
             if getattr(m, key) is not None:
@@ -4032,6 +4080,7 @@ class PostEngine:
         self._session = session
         self.post = post
         self.decoder = decoder
+        self.lowering = lowering
         return first
 
     @property
@@ -4058,6 +4107,7 @@ class PostEngine:
         if (
             self.machine.schedule_post_feeds
             or self.machine.traverse_feed_mm_min is not None
+            or (self.setup_tolerance_mm is not None and self.setup_tolerance_mm < self.machine.tolerance_mm)
             # A lathe's moves are written without Y words (`on_motion`).
             or (isinstance(post, GCodePost) and post._lathe())
             or self.machine.dialect.x_diameter
@@ -4738,9 +4788,18 @@ class PostEngine:
 
 
 def stream_program(
-    header, events, machine, *, post=GCodePost, decoder=NativeGCodeDecoder, cancel=None, run_id=None, lowering=None
+    header,
+    events,
+    machine,
+    *,
+    post=GCodePost,
+    decoder=NativeGCodeDecoder,
+    cancel=None,
+    run_id=None,
+    lowering=None,
+    setup_tolerance_mm=None,
 ):
-    engine = PostEngine(machine, post, decoder=decoder, lowering=lowering)
+    engine = PostEngine(machine, post, decoder=decoder, lowering=lowering, setup_tolerance_mm=setup_tolerance_mm)
     yield engine.begin(header, run_id=run_id, cancel=cancel)
     yield from engine.consume_events(events, cancel=cancel)
     yield engine.finish(cancel=cancel)

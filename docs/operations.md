@@ -3215,13 +3215,22 @@ as a rub.
 
 A lathe setup's `tolerance_mm` is what every move may be into the part, the
 posted program's moves included: `Job.post` reads the program back and checks
-it with the same tolerance. A post writes within its machine's own
-`tolerance_mm` (0.01 mm unless declared) and decimals: an arc whose words
-cannot be exact at three decimals is written slightly off, or as chords. So
-a setup tolerance tighter than the posting can hold is refused when the
-program is read back, naming both tolerances: declare a machine
-`tolerance_mm` no larger than the setup's (with decimals to match), or a
-setup tolerance the posting fits in. A lathe program has no Y words.
+it with the same tolerance. When posting a turning setup, `PostedRun` passes
+the setup's `tolerance_mm` as `setup_tolerance_mm` so arc word selection and
+chord lowering are bounded by `min(machine.tolerance_mm, setup.tolerance_mm)`:
+- an arc that has no consistent words within that bound is refused at posting
+  (naming the arc, the setup's tolerance and the fixes), or lowered to checked
+  line segments when `lowering=LoweringOptions(native_arcs=True)` is used;
+- chord lowering caps `chord_tolerance_mm` to at most half that bound while
+  still validating it against `machine.tolerance_mm / 2`;
+- `machine.tolerance_mm` keeps its meaning for position matching, output
+  comparison and other machine checks, and when `machine.tolerance_mm <=
+  setup.tolerance_mm` the posted program is unchanged.
+
+If plain word rounding at the control's decimals still pushes a move past the
+setup's tolerance, the read-back check refuses it by name: use more decimals
+if the controller accepts them, or raise the setup's `tolerance_mm`. A lathe
+program has no Y words.
 
 Playback seeks to any point, within a move too: the stock shown partway
 through a move is the planner's move kernel on that first part of the move,
