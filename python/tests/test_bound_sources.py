@@ -329,9 +329,6 @@ class BoundSourcesTest(unittest.TestCase):
         scheduled = high.schedule(program)
         self.assertGreater(scheduled.motion_seconds, 25.0)
 
-        with self.assertRaisesRegex(ValueError, "motion time.*per_block_s"):
-            replace(high, motion_policy=replace(high.motion_policy, per_block_s=1e308)).schedule(program)
-
         for bad in (0, -1, float("nan"), float("inf")):
             with self.assertRaisesRegex(ValueError, rf"tangential_accel_mm_s2.*{bad}"):
                 MotionPolicy(tangential_accel_mm_s2=bad, rapid_feed_mm_min=6000)

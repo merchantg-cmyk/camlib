@@ -45,6 +45,13 @@ class MotionPolicyTest(unittest.TestCase):
         self.assertAlmostEqual(summary['source_exact_stop_seconds'], 3.975)
         self.assertAlmostEqual(summary['decoded_exact_stop_seconds'], 3.975)
 
+        # Each stop fits in the report, but the second stop overflows the total.
+        excessive = replace(machine, motion_policy=replace(machine.motion_policy, per_block_s=1e308))
+        with self.assertRaisesRegex(ValueError, 'motion 2: motion time.*per_block_s'):
+            excessive.schedule(program)
+        with self.assertRaisesRegex(ValueError, 'motion 2: motion time.*per_block_s'):
+            list(post_program(program, excessive))
+
     def test_fixed_stop_cost_checked_post_includes_rapid(self):
         program, machine = fixture()
         events = list(program.events)
