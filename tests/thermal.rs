@@ -1701,3 +1701,184 @@ fn controller_kerf_lead_arcs_are_cut_in_quarter_turns() {
         assert!(arcs.iter().all(|w| (w.to_degrees() - 75.).abs() < 1e-9), "{arcs:?}");
     }
 }
+
+fn polygon(points: &[[f64; 2]]) -> Boundary {
+    Boundary {
+        vertices: points.iter().map(|p| [p[0], p[1], 0.]).collect(),
+    }
+}
+
+/// One part, cut with the default operation but no small holes.
+fn one_part(outer: Boundary, holes: Vec<Boundary>, extra: serde_json::Value) -> Result<(Vec<Event>, ThermalCutPlan, Stock), String> {
+    let mut values = serde_json::json!({"small_holes": null});
+    for (k, v) in extra.as_object().unwrap() {
+        values[k] = v.clone();
+    }
+    let mut op = operation(values);
+    op.parts = PlanarRegion {
+        components: vec![Component { outer, holes }],
+        ..parts()
+    };
+    run(op)
+}
+
+/// The least distance from p to any cut or lead the plan made (checked on
+/// the motions, not on the offset that made them).
+fn beam_reach(events: &[Event], p: [f64; 2]) -> f64 {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Motion { motion } if matches!(motion.kind, MoveKind::Cut | MoveKind::Lead) => Some(samples(&motion.curve)),
+            _ => None,
+        })
+        .flatten()
+        .map(|q| dist(q, p))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// An outline with a notch in its top edge, `width` wide, 10 mm deep.
+fn notched(width: f64) -> Boundary {
+    let (l, r) = (40. - width / 2., 40. + width / 2.);
+    polygon(&[[20., 20.], [100., 20.], [100., 60.], [r, 60.], [r, 50.], [l, 50.], [l, 60.], [20., 60.]])
+}
+
+/// An outline with a V-shaped inside corner of `angle_deg`, its tip at (60, 30).
+fn v_corner(angle_deg: f64) -> Boundary {
+    let a = 30. * (angle_deg.to_radians() / 2.).tan();
+    polygon(&[[20., 20.], [100., 20.], [100., 60.], [60. + a, 60.], [60., 30.], [60. - a, 60.], [20., 60.]])
+}
+
+#[test]
+fn a_feature_the_kerf_cannot_enter_is_refused_by_name() {
+    // #487: a 1.0 mm notch under a 1.5 mm kerf. The offset loop keeps its
+    // topology and runs across the notch's mouth: refused, naming the loop,
+    // the material left and the opening against the kerf.
+    let error = one_part(notched(1.), vec![], serde_json::json!({})).err().unwrap();
+    assert!(error.contains("part 0 outline: the 1.5 mm kerf cannot reach"), "{error}");
+    assert!(error.contains("its opening is 1.000 mm"), "{error}");
+    assert!(error.contains("Widen it in the drawing to at least 1.520 mm"), "{error}");
+    let left: f64 = error.split(" mm of material would be left").next().unwrap().rsplit(' ').next().unwrap().parse().unwrap();
+    // The path crosses the mouth where the arcs round its two corners
+    // meet; the floor's corners are the farthest from there.
+    let meet = 60. + (OFFSET * OFFSET - 0.25).sqrt();
+    assert!((left - (0.5f64.hypot(meet - 50.) - OFFSET)).abs() < 0.002, "{left}");
+    // Wider than the kerf: cut, and the beam reaches the floor (measured on
+    // the planned moves).
+    let (events, _, _) = one_part(notched(2.), vec![], serde_json::json!({})).unwrap();
+    assert!(beam_reach(&events, [40., 50.]) <= OFFSET + 0.01);
+    // The same narrow arm on a hole, whose offset keeps its topology too.
+    let hole = polygon(&[[40., 40.], [60., 40.], [60., 60.], [50.5, 60.], [50.5, 70.], [49.5, 70.], [49.5, 60.], [40., 60.]]);
+    let error = one_part(rect(20., 20., 120., 100.), vec![hole], serde_json::json!({})).err().unwrap();
+    assert!(error.contains("part 0 hole 0: the 1.5 mm kerf cannot reach"), "{error}");
+    // A U-shaped slot (a half-circle floor) narrower than the kerf.
+    let u = Boundary {
+        vertices: vec![[20., 20., 0.], [100., 20., 0.], [100., 60., 0.], [40.4, 60., 0.], [40.4, 50., -1.], [39.6, 50., 0.], [39.6, 60., 0.], [20., 60., 0.]],
+    };
+    let error = one_part(u, vec![], serde_json::json!({})).err().unwrap();
+    assert!(error.contains("its opening is 0.800 mm"), "{error}");
+    // Inside corners keep the kerf's rounding, however sharp, and are cut:
+    // the material left at the tip is the rounding's, offset / sin(angle /
+    // 2) - offset (measured on the planned moves).
+    for angle in [90., 50., 20.] {
+        let (events, _, _) = one_part(v_corner(angle), vec![], serde_json::json!({})).unwrap();
+        let tip = beam_reach(&events, [60., 30.]) - OFFSET;
+        let rounding = OFFSET / (f64::to_radians(angle) / 2.).sin() - OFFSET;
+        assert!((tip - rounding).abs() < 1e-3, "{angle}: {tip} {rounding}");
+    }
+    // So does a 0.3 mm inside fillet drawn as eight short lines: the
+    // roundings of its vertices overlap, and it rounds as one corner.
+    let mut points = vec![[20., 20.], [100., 20.], [100., 40.]];
+    points.extend((0..=8).map(|k| {
+        let a = f64::to_radians(270. - 90. * k as f64 / 8.);
+        [60.3 + 0.3 * a.cos(), 40.3 + 0.3 * a.sin()]
+    }));
+    points.extend([[60., 60.], [20., 60.]]);
+    let (events, _, _) = one_part(polygon(&points), vec![], serde_json::json!({})).unwrap();
+    // The kerf circle tangent to both edges: its centre OFFSET from each.
+    let corner = [60. + OFFSET, 40. + OFFSET];
+    assert!(beam_reach(&events, corner) < 1e-3);
+}
+
+#[test]
+fn a_negative_overcut_stops_within_a_kerf_of_the_cut_and_is_reported() {
+    // #487: -0.5 mm stops every loop where its kerf still meets the kerf at
+    // its start, and each is reported with its uncut length.
+    let (events, plan, _) = run(operation(serde_json::json!({}))).unwrap();
+    let r = plan.report();
+    assert_eq!(r.stopped_short.len(), 6);
+    assert!(r.stopped_short.iter().all(|s| s.uncut_mm == 0.5));
+    // Measured on the moves: the last cut of each loop ends within a kerf
+    // (less the boundary tolerance) of its lead-in or its first cut.
+    let mut lead_in: Vec<[f64; 2]> = vec![];
+    let mut first: Option<[f64; 2]> = None;
+    let mut last: Option<[f64; 2]> = None;
+    let mut loops = 0;
+    for e in &events {
+        match e {
+            Event::Motion { motion } if motion.kind == MoveKind::Lead && first.is_none() => lead_in.extend(samples(&motion.curve)),
+            Event::Motion { motion } if motion.kind == MoveKind::Cut => {
+                first.get_or_insert(xy(motion.curve.start()));
+                last = Some(xy(motion.curve.end()));
+            }
+            Event::Beam { power_percent } if *power_percent == 0. => {
+                let stop = last.take().unwrap();
+                let start = first.take().unwrap();
+                let gap = lead_in.drain(..).chain([start]).map(|q| dist(q, stop)).fold(f64::INFINITY, f64::min);
+                assert!(gap <= KERF - 0.01, "{gap}");
+                loops += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(loops, 6);
+    // -10 mm would leave material joining the part to the sheet: refused,
+    // naming the bound and micro_joints for tabs.
+    let error = run(operation(serde_json::json!({"overcut_mm": -10.}))).err().unwrap();
+    assert!(error.contains("overcut_mm -10 stops the beam 10 mm before the loop closes"), "{error}");
+    assert!(error.contains("must stop within 1.490 mm"), "{error}");
+    assert!(error.contains("micro_joints"), "{error}");
+    // No negative overcut: nothing reported.
+    let (_, plan, _) = run(operation(serde_json::json!({"overcut_mm": 0.}))).unwrap();
+    assert!(plan.report().stopped_short.is_empty());
+}
+
+#[test]
+fn refusals_name_the_value_the_limit_and_the_change() {
+    // #489. The parts' boundary error must fit boundary_tolerance_mm: the
+    // refusal names the error and the tolerance needed, and that one cuts.
+    let with_error = |error: f64, tolerance: f64| {
+        let mut op = operation(serde_json::json!({"boundary_tolerance_mm": tolerance}));
+        op.parts.boundary_error_mm = error;
+        run(op)
+    };
+    let error = with_error(0.01, 0.01).err().unwrap();
+    assert!(error.contains("the parts' boundary error 0.0100 mm"), "{error}");
+    assert!(error.contains("needs a boundary_tolerance_mm of at least 0.0403 mm"), "{error}");
+    assert!(error.contains("raise boundary_tolerance_mm to at least 0.0403"), "{error}");
+    with_error(0.01, 0.0404).unwrap();
+    // Past what boundary_tolerance_mm may be: only a smaller error helps.
+    let error = with_error(0.03, 0.1).err().unwrap();
+    assert!(!error.contains("raise boundary_tolerance_mm"), "{error}");
+    assert!(error.contains("smaller max_error_mm"), "{error}");
+    // A hole the kerf path cannot fit in, and two parts closer than it: named,
+    // with the width (twice the offset: the kerf and the margins).
+    let mut small = parts();
+    small.components[0].holes.push(circle([40., 40.], 0.5));
+    let mut op = operation(serde_json::json!({}));
+    op.parts = small;
+    let error = run(op).err().unwrap();
+    assert!(error.contains("part 0 hole 3 is lost: it is nowhere wider than 1.510 mm"), "{error}");
+    assert!(error.contains("topology"), "{error}");
+    let close = PlanarRegion {
+        components: vec![
+            Component { outer: rect(20., 20., 60., 60.), holes: vec![] },
+            Component { outer: rect(61.3, 20., 100., 60.), holes: vec![] },
+        ],
+        ..parts()
+    };
+    let mut op = operation(serde_json::json!({"small_holes": null}));
+    op.parts = close;
+    let error = run(op).err().unwrap();
+    assert!(error.contains("parts 0 and 1 are closer together than 1.510 mm"), "{error}");
+    assert!(error.contains("at least 1.510 mm apart"), "{error}");
+}

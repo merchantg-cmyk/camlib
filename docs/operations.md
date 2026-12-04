@@ -240,7 +240,11 @@ without a word:
   operation that opens a start there, or a region without that area.
 - **A region the cutter fits nowhere in refuses the operation**, since it
   can do nothing it was asked to. (This used to be an empty plan with a
-  `CamWarning`.)
+  `CamWarning`.) That includes a slot exactly the cutter's width (plus twice
+  the radial allowance): the tool centres have only its centre line, no area
+  to clear. Established CAM practice cuts a slot the tool's width as one pass
+  with the tool centre on the path: cut it with `Trace` along the centre line,
+  as the refusal says.
 - `Pocket` and `RestPocket` refuse before any
   motion. `AdaptivePocket` plans from the stock, so it
   refuses when a level starts, before that level's first motion: for the
@@ -930,7 +934,15 @@ Required: `region` (the part footprint to **keep**), `floor_z_mm`,
 `stepdown_mm`, `clearance_z_mm`. Cuts along the outside (`boundaries="outer"`),
 inside of holes (`"holes"`) or both (`"all"`). Optional tangent leads
 (`lead_in_mm`, `lead_out_mm`) and allowances. It cuts a band one tool wide
-next to the wall, not all the stock outside it. `cutting_sense` is `"climb"`
+next to the wall, not all the stock outside it.
+
+A lead is a straight line tangent to the path where the loop starts (in) or
+ends (out). Where the wall curves towards the cutter there (a round bore, a
+rounded pocket corner, a notch) a straight lead leaves it at once and would cut
+the part: the operation is then refused before any motion, naming the loop and
+the lead, where it would cut, and the longest straight lead that fits there (to
+the micrometre), or that none does and the lead should be 0. Arc leads,
+tangent to the wall, are not available yet (#510). `cutting_sense` is `"climb"`
 (default) or `"conventional"` for a clockwise spindle; `reverse` overrides it
 with an explicit loop direction.
 
@@ -1110,8 +1122,8 @@ optimization remains separate work.
 
 Clearance travel and fixed pecks remain the defaults. `r_plane_travel=True`
 returns to `retract_z_mm` between holes. The first approach and final exit
-retain the original clearance pose. R remains strictly above the stock top,
-as before. The stream requires both `StreamChecks.scene` and `stock_contact`;
+retain the original clearance pose. R stays strictly above the material under
+the holes (see [the R plane](#the-r-plane) below). The stream requires both `StreamChecks.scene` and `stock_contact`;
 every XY rapid must have **Clear** reports from both before it is committed.
 Missing checks, obstruction, exhausted proof budgets and uncertain clearance
 refuse the run. There is no automatic clearance-route fallback. Correct the
@@ -1128,7 +1140,7 @@ new series. This follows [LinuxCNC 2.9, G98/G99](https://linuxcnc.org/docs/2.9/h
 For explicit pecks, use `peck_schedule=PeckSchedule(first_mm, decrement_mm,
 minimum_mm, max_pecks=10000)` and omit `peck_mm`. All dimensions are caller
 cutting data, not recommendations. The first increment is measured from the
-stock top; each later increment decreases to the declared minimum. The last
+stock top (from the R plane when it is over lower, cleared floors); each later increment decreases to the declared minimum. The last
 partial increment stops exactly at the original tip/full-diameter target.
 `peck_mode` still selects full retract or chip break, with the existing fed
 returns/reentry and declared distances. A budget counts pecks per hole;
@@ -1181,6 +1193,25 @@ controller settings (LinuxCNC: 0.254 mm, i.e. 0.010 in), so set
 refuses a mismatch. Posts without the cycle write the same moves explicitly.
 The stock checks prove each rapid inside a hole clear from the plunge that
 drilled it. Pecking with a dwell has no standard cycle and is refused.
+
+### The R plane
+
+`retract_z_mm` is the R plane: where the rapid down from the clearance height
+stops and feeding starts (LinuxCNC G-code reference, canned cycles G81-G89,
+"Preliminary and In-Between Motion"). It must be
+above the material where the drill comes down, and not above `clearance_z_mm`.
+Above the stock top it is always accepted. Below the original stock top (holes
+on floors already cleared beside a taller rib, say) it is accepted in a run,
+where the operation is planned against the stock the earlier operations left:
+the remaining stock under every hole's drill footprint (whole cells, so an
+overestimate) must be below it. Otherwise the operation is refused with the
+hole, the height of the stock there and the fix (raise `retract_z_mm` above it,
+or clear that stock first). Stock only loses material, so a top proven before
+the first hole holds for every hole. Pecks, the peck schedule and the flute
+length are then measured from the R plane, as the canned cycles measure their
+pecks; over the stock top they are measured from the stock top, as before.
+Planned against the stock box alone (`DrillingPlan::prepare`), R must be above
+the stock top.
 
 ## Bore milling: `Bore`
 
@@ -1554,6 +1585,14 @@ it. Wider chamfers are cut in steps of `width_step_mm` (default: one pass).
 cone from the tool's tip (radially), so the flank cuts, not the point. `lead_in_mm`/`lead_out_mm` add tangent
 leads. A tool that does not cut at its center needs its entry proven cleared
 in the stock first.
+
+The tip must be within the flutes' reach of the stock top. In a run, planned
+against the stock the earlier operations left, a chamfer on an edge of a lower
+floor already cleared (deeper below the original stock top than the flutes
+reach, though the cutter meets only the stock at that floor) is instead checked
+move by move, as `Parallel` and `Waterline` are (#161): the parts above the
+flutes (neck, shank, holder) must stay above the committed stock within their
+reach, or the move is refused naming the part, the stock's top and the tip.
 
 ## Deburr: `Deburr`
 
@@ -2488,7 +2527,13 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   same path with G41/G42 (G41 for the usual direction: the controller offsets
   toward the scrap, on the left of travel; G42 with `reverse=True`), turned on
   over the straight lead-in and off over the straight lead-out, so the
-  operator can trim the kerf at the controller.
+  operator can trim the kerf at the controller. The parts' own boundary
+  error (the CAD export's `max_error_mm`, or the largest gap a DXF join
+  closed) must fit the tolerance: `boundary_tolerance_mm` holds twice the
+  error twice plus 16 x `tolerance_mm`, and a refusal names the error and the
+  `boundary_tolerance_mm` it needs. A hole nowhere wider than the kerf path's
+  width, or two parts closer than that, is refused naming the hole or parts
+  and the width.
 - **Kerf proof**: every kerf path, lead, link and pierce point is proven
   clear of every part (a cylinder the kerf wide, the pierce clearance for a
   pierce) before any motion is planned. A kerf path runs only half of
@@ -2569,6 +2614,14 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   final rapids are checked again against the freed pieces apart from the
   routing, and the report counts the `rerouted_rapids`. Not planned together
   with `common_line`.
+- **Features under the kerf**: every boundary of every part is measured
+  against its own kerf path, point by point. Inside corners keep the kerf's
+  rounding (the circle of the kerf path's offset tangent to both edges; turns
+  closer together than their roundings reach, such as a curve drawn as short
+  lines, round as one corner). Any other material left is a notch, slot or
+  gap narrower than the kerf, or an arm of a hole likewise, that the path
+  would cross at its mouth and leave uncut: it is refused, naming the loop,
+  where, the material left, the opening and the width to draw instead.
 - **Direction**: outlines clockwise, holes counter-clockwise (the part on the
   right of travel, the good side of a plasma arc with clockwise swirl);
   `reverse=True` swaps both.
@@ -2583,9 +2636,22 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
     tangent, from 0 (in line with the edge, along its extension) to 90 (square
     to it) for a lead-in, and from 0 up to below 180 for a lead-out. A
     lead-out angle above 90 turns back into the scrap as a dogleg (for example
-    120 degrees); 180 would run straight back along the cut and is refused. An
-    in-line lead-out is the in-line overrun along the cut. An in-line lead-in
-    belongs at a corner (below): on a straight edge its pierce would lie on
+    120 degrees); 180 would run straight back along the cut and is refused.
+    A dogleg turns back towards the loop's own lead-in. It may cross the
+    lead-in's kerf, and must end in uncut skeleton (Hypertherm, *Thick metal
+    cutting techniques*, white paper 807850 r2: p. 3 turns about 120 degrees
+    "into the skeleton" so the molten metal "melts the tab"; p. 6 cuts the
+    segment after the turn fast for the arc "to reattach to the opposite side
+    of the kerf"). So, from where its kerf has left the loop's
+    (`kerf / sin(angle_deg)` along it), each stretch of its centre line
+    inside the lead-in's kerf must cross the lead-in's centre line exactly
+    once, taking no longer over it than a crossing at that angle does
+    (`kerf / sin` of the angle), and its last kerf width must lie outside the
+    lead-in's kerf and the pierce crater (half a kerf and
+    `pierce_clearance_mm` round the pierce). A dogleg that runs back along the
+    lead-in (60 degrees in, 120 out ends on the pierce point) is refused,
+    naming the loop and what to change (#486). An in-line lead-out is the
+    in-line overrun along the cut. An in-line lead-in belongs at a corner (below): on a straight edge its pierce would lie on
     the kerf path, against the part, and is refused by the pierce clearance.
   - `Lead.arc(radius_mm, sweep_deg)`: a tangent arc of that sweep, more than 0
     and at most 180 degrees (beyond a half turn the arc turns back towards the
@@ -2651,12 +2717,49 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
     short straight lead-in with "a small leadout (positive overburn)";
     Hypertherm FAQ "How can I cut better holes?": "Don't program a lead-out;
     instead, use an overburn technique ... staying on the hole radius").
+    The beam must stop where its kerf still meets the kerf cut at the
+    loop's start (its lead-in, or the start itself), so the loop is cut
+    through: the plasma off command "issued before crossing the kerf",
+    with the slug dropping as the arc extinguishes (Hypertherm, "Techniques
+    to improve small hole cut quality on carbon steel with a CNC plasma
+    system", 2001, "Kerf crossing point"). A negative overcut that stops
+    further back, or before half the loop, is refused: it would leave a
+    tab, and tabs are `micro_joints`. Any stop within one kerf along the
+    loop always meets it. The report lists each loop cut short with its
+    uncut length (`stopped_short`: part, hole, `uncut_mm`).
     `Lead.line(length_mm, 0)` as the lead-out is the straight overrun: at a
     straight edge it continues along the cut, at a corner along the previous
     edge's extension.
 - **Pierce**: each pierce point keeps `pierce_clearance_mm` (default one kerf)
   beyond half a kerf from every part. In a hole too small for the leads, the
   pierce moves to the hole center (reported).
+- **On the sheet**: the sheet is the setup's stock box. Every pierce point and
+  every lead-in and lead-out lies on it with its kerf (half a kerf inside each
+  edge, within `tolerance_mm`), so the torch is never fired beside the plate:
+  a pierce needs the plate under it (Hypertherm, *Thick metal cutting
+  techniques*, white paper 807850 r2, p. 8: the torch is positioned "over the
+  pierce location" for its initial height sensing, and the arc must "transfer
+  to the surface of the plate"). A loop whose leads would leave the sheet at
+  its own start is started where they are on it and clear of the parts: the
+  middle of its longest straight edge that allows it, or the next start
+  `lead_placement` allows, with the lead-out measured where it leaves the
+  loop after `overcut_mm` (reported in the diagnostics). A loop with no such
+  start, or a start declared with `starts=` whose leads leave the sheet, is
+  refused before any move, naming the loop, the point furthest out, the
+  sheet's edge and by how much its kerf is past it: move the start
+  (`lead_placement`), shorten the lead or use a larger sheet. Chain links and
+  a common line's pierce and lead are held to the same rule. Not held to it,
+  because they are meant to start or end beyond an edge: the lead-in of an
+  edge start (`edge_starts`), the crop cut and the skeleton cut-up, whose
+  ends the caller places. The loop's own cut is held to it too (#517): the
+  kerf path runs half a kerf outside the part, so a part drawn on the
+  sheet's edge would be cut there with its whole kerf off the plate, the
+  beam on (a plasma arc loses its transfer, a laser cuts the table). Such a
+  cut is refused before any move, naming the loop, the point furthest out,
+  the sheet's edge, and how far to move the part in from it (at least the
+  kerf, so the whole kerf lands on the plate), or use a larger sheet. A nest keeps this
+  room and its edge margin for every part ([nesting](nesting.md)); the cut
+  itself knows the stock box only, not a remnant's outline or holes.
 - **Small holes** (`SmallHoles(feed_percent=60, max_diameter_mm=None,
   height_control_off=True)`): holes up to `max_diameter_mm` (default 1.5 ×
   the sheet thickness, Hypertherm's definition) are cut at the reduced feed,
@@ -2666,6 +2769,10 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   control (QtPlasmaC, lasers). `height_mode="program"` writes the moves itself:
   up to `travel_height_mm`, down to `pierce_height_mm`, beam on, `pierce_delay_s`,
   down to `cut_height_mm` at `plunge_mm_min`.
+  The pierce delay is a dwell with the beam on. On a GRBL laser (M4, dynamic
+  power, off while the machine stands still) the GRBL post holds the beam on
+  for it at constant power (`G1 M3`, `G4`, `M4`); a post that cannot is
+  refused rather than writing a dwell with the beam off.
 - **Posts**: generic G-code (`M3 S`/`M5`, declared THC words), GRBL laser
   (`M4 S`, [examples/grbl_post.py](../examples/grbl_post.py)), [QtPlasmaC](qtplasmac-post.md), [Centroid CNC12
   plasma](centroid-plasma-post.md) and [WinCNC plasma](wincnc-plasma-post.md).
@@ -3054,6 +3161,28 @@ with job.record("lathe", rapid_mm_min=6000) as run:   # playback: Player(run)
 program = job.post_nc("lathe", machine=machine)        # checked NC text
 ```
 
+The part must lie within the stock: a setup whose part reaches in front of
+the stock's end, behind its chuck-side end, or to a radius the stock does
+not have anywhere along its length is refused before any move, with the
+values (`the part reaches radius 15 between z -40 and z -39.75, more than
+the stock's radius 12 there`). Stock that is not a bar (sections, or what an
+earlier chucking left) is compared stretch by stretch, with the setup's
+`tolerance_mm`. Inside likewise: over the length of the part's `bore`, a
+bore certainly smaller than the hole the stock already has there (a tube
+whose hole is larger than the part's bore) is refused before any move (`the
+part's bore is radius 12.5 between z -30 and z -29.75, but the stock already
+has a hole of radius 14 there`): no cut fills it.
+
+A `bore` whose deepest point is on the part's back face (within the setup's
+`tolerance_mm`) goes through the part: past it there is no part, so a
+boring bar or a drill may run out through the back face into the stock that
+is parted off (a through bore bored to `z_end_mm` at the back face). A bore
+that ends in front of the back face is a blind hole, solid past its bottom.
+
+An outside operation (`TurnFace`, `TurnRough`, `TurnFinish`) with a boring
+tool (`side="inner"`) is refused by name before any move: the bar cuts only
+inside a bore (`TurnBoreRough`, `TurnBoreFinish`).
+
 ### Lathe tool changes
 
 What a lathe does at a tool change is the machine's own (a turret, a gang
@@ -3333,7 +3462,18 @@ roughing setup its allowance.
   `bore`, plunging outward from inside the open hole, entered and left
   along the axis); `TurnPartOff(z_mm)`: the blade's +z side at the part's back
   face, plunged to the axis (the blade must be deeper than the stock radius;
-  the holder is checked). A rapid back out along the plunge it just made is
+  the holder is checked). A blade is held to its declared depth (#491): the
+  `depth_mm` of its `GrooveInsert` (or `FaceGrooveInsert`) is how deep it
+  reaches below the walls it cuts, measured from its tip at the bottom of
+  each plunge to the highest stock in hand over the blade's width and in the
+  stock bins touching it on both sides (for a face groove, the face in hand
+  beside it; inside a bore, the bore beside it). A grooving, parting or face
+  grooving operation with a plunge deeper than that is refused before any
+  move, naming the depth asked and the blade's; parting off counts to the
+  blade's tip, a nose radius past the axis. This holds whatever holder is
+  declared: `TurningHolder.rectangle` for a blade is as wide as the blade
+  and follows it down its own groove, so it bounds nothing. A rapid back
+  out along the plunge it just made is
   clear by construction. A full-radius blade (`GrooveInsert` exactly two
   nose radii wide, its front one round edge) is a blade like any other: a
   round groove of its radius, `z_from_mm`..`z_to_mm` the arc's centre ±
@@ -3347,10 +3487,26 @@ roughing setup its allowance.
 - `TurnThread(z_start_mm, z_end_mm, major_radius_mm, pitch_mm, depth_mm,
   passes=6, infeed_angle_deg=29.5, spring_passes=1)`: single-point threading
   with a `ThreadInsert` tool, spindle-synchronized passes of constant chip
-  area. The thread must start where the diameter starts (the passes run
+  area. `infeed_angle_deg` is at most the thread's flank, half the insert's
+  profile angle (30 for a 60 degree insert): radial infeed (0), flank
+  infeed (the half angle) or modified flank infeed between them, which
+  threading-insert makers recommend 1 to 5 degrees less than the flank
+  (ISCAR, "General Thread" technical information, "Infeed Methods"). A
+  steeper infeed would put every pass but the last outside the finished
+  thread form, and is refused before any move, naming both angles (#490).
+  The thread must start where the diameter starts (the passes run
   through everything before it), and its run-out (depth × tan of half the
   profile angle) must be free of shoulders. The stock keeps its crests (only
-  its solid bound moves to the root). With a boring-side tool
+  its solid bound moves to the root). The thread must cut the work (#492):
+  before any move, its deepest pass (outside, the root at `major_radius_mm
+  - depth_mm`; inside, the major radius) is held against the stock in hand
+  over `z_end_mm`..`z_start_mm`. A thread that meets no stock there (a
+  major diameter above the turned diameter, an internal thread in a bore
+  already past it) is refused, naming its major diameter, the diameter its
+  deepest pass reaches and the stock's. Where it meets the stock over only
+  part of its length, the report lists the stretches it does not cut in
+  `thread_uncut_z_mm` (a relief groove it runs out into, a diameter turned
+  below its root). With a boring-side tool
   (`side="inner"`) the thread is internal: the `bore` is its minor
   diameter, the passes cut out to `major_radius_mm`, pull out toward the
   axis and leave along it inside the crests; a blind bore needs room past
@@ -3384,7 +3540,15 @@ roughing setup its allowance.
   bore leaves that diameter (a step, or the start of a taper or fillet).
   `TurnBoreFinish(z_end_mm, allowance_mm=0)`: along the
   bore from the front face to `z_end_mm` (arcs as arcs, like `TurnFinish`),
-  then out at 45 degrees and along the axis. Where the insert cannot follow
+  then out at 45 degrees and along the axis, backed off the wall by
+  `clearance_mm`. Where the bar has less room than that in the bore (its far
+  side would meet the opposite wall: a bore just above the bar's smallest
+  bore, #493), it backs off to the middle of the room it has instead (half
+  the largest back-off the move checks admit for that exit and the way
+  out), and the moves are checked as every move is. The operation's report
+  then has `exit_back_off`: the back-off used (`back_off_mm`), the
+  clearance asked (`clearance_mm`), the room found (`room_mm`) and why
+  (`reason`); with the full clearance it has none. Where the insert cannot follow
   the bore (#475: a relief groove behind an internal thread, an undercut,
   any stretch that opens out toward the chuck more steeply than the insert
   trails its nose, or closes in more steeply than it leads), the path is
@@ -3496,7 +3660,9 @@ roughing setup its allowance.
     and for a boring bar a `TurningBar(diameter_mm, axis_x_mm, z_mm,
     axis_y_mm)`. `TurningHolder.rectangle(insert=, nose_radius_mm=, side=,
     width_mm=, length_mm=, offset_mm=, y_mm=)` builds camlib's rectangle:
-    outside, a shank behind the insert's reach; boring, an axial bar
+    outside, a shank behind the insert's reach (for a grooving blade, as
+    wide as the blade: it cannot show the body behind a blade, whose
+    declared depth is the bound instead, #491); boring, an axial bar
     `width_mm` across, its top `offset_mm` under the nose center,
     `length_mm` out of the bore.
   - Holders from the maker's model (#110): `TurningHolder.from_model(model)`

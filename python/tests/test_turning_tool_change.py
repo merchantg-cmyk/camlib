@@ -945,27 +945,29 @@ TIP_KEPT_SHA256 = {
 # machine definition and of each program, for this file's two-tool job.
 # (#433 removed GCodeDialect's invented default dwell_max_s=1e5; fanuc_lathe_post
 # declares dwell=None and omits dwell_max_s, updating only its machine hash;
-# every NC program, setup and centroid_lathe_post hash is unchanged.)
+# every NC program, setup and centroid_lathe_post hash is unchanged. #493:
+# fanuc_lathe_post declares thread_lead_decimals, 4 at 3 millimetre decimals,
+# again its machine hash only.)
 BEFORE_421 = {
     "tip_kept": {
         "setup": "5292485d88d9bb47446b3139321c57bb0c092ade2fdb196e23228966b224d539",
         "centroid_lathe_post.machine": "c36c22928be5ea05f0b6b7a8b96f335f9806b05d8c2d26de464ed83776dec4a1",
         "centroid_lathe_post.nc": "081f1911962133d079b543323014b221f5d4672fb12db072d37ac894445aa56c",
-        "fanuc_lathe_post.machine": "25342c67f1aca0c66ee8790c8ef06eebea8690fde6aed88bf48fd36f3b4b6923",
+        "fanuc_lathe_post.machine": "c5d451eacfc4751d3d1e5bc4a1f6119f175dc1892000cb92c569713a93e8855a",
         "fanuc_lathe_post.nc": "a6df6fcdb28fbc8fb764b330526bf1e6cceef3c807e0dc36df054581b2e0a770",
     },
     "carriage_kept": {
         "setup": "3ab045d70e0af676672ecaaf4021cd18882f9d493fec8da0a1cff2158d6439d3",
         "centroid_lathe_post.machine": "517dad99fd66f45055fd631480776a940839a52e0ae3df6abbeb5cf2c5bd4673",
         "centroid_lathe_post.nc": "081f1911962133d079b543323014b221f5d4672fb12db072d37ac894445aa56c",
-        "fanuc_lathe_post.machine": "30119e3bad82cec04b4b236170c68b42acb09b0037362452c1c456ff0b8f4c07",
+        "fanuc_lathe_post.machine": "444bd6e79ff8fbcdec1703fc25fb20ff822a515d6e829e60929b69525f091f4f",
         "fanuc_lathe_post.nc": "a6df6fcdb28fbc8fb764b330526bf1e6cceef3c807e0dc36df054581b2e0a770",
     },
     "machine_position": {
         "setup": "552421501f7ce69405672bca6cc217bf17502a949978127312952ccf00b69fe9",
         "centroid_lathe_post.machine": "23d9d70bb2eda84ec37e54afb60ed36b718f936371d3fd2d4d08c5a738e18d6f",
         "centroid_lathe_post.nc": "c39f74545b6bf26cb3eac2ab84565d979906a39c8179962ddf0e8d13fd55ec23",
-        "fanuc_lathe_post.machine": "3ba2222ab219370d4c7063e1768804921db98b98d2c6a7a9b1d8d194714a4166",
+        "fanuc_lathe_post.machine": "3a6722a0822555466cc2132ab1d0339664572dbf968479fd9aba7ac6d8ea63b9",
         "fanuc_lathe_post.nc": "22d4ced8352ad5f339a1f04510bf06cf92777f9e94da4f812bf5f33bd6077c75",
     },
 }
@@ -973,12 +975,13 @@ BEFORE_421 = {
 
 # What the bounded job without tip_travel_mm compiled, declared and posted
 # at 7c7ffbc (before #432; fanuc_lathe_post.machine updated for #433 omitting
-# the unrequested dwell_max_s default).
+# the unrequested dwell_max_s default, and for #493 declaring
+# thread_lead_decimals).
 BOUNDED_NO_TRAVEL_7C7FFBC = {
     "setup": "3955e793414156da957c229b468d7636b6ed4f1b03bfe738887b634ff3c7a5a7",
     "centroid_lathe_post.machine": "3e96541fd9ca511978b7b6a70354cc629408290f6beb8ed5c9e0bcfc38bed172",
     "centroid_lathe_post.nc": "7beb98fb3f3ef064539b6ac71eaf899b5f1f3c973116c65988710c6fd9800560",
-    "fanuc_lathe_post.machine": "041f9d667c8da8b257b4c55f2e6fc55eb5c792f8914e38f105fc269aac040c71",
+    "fanuc_lathe_post.machine": "54803b1bd2bb48d43d12fb1544a24487a51bc14e84212094f7521083ac06d5fb",
     "fanuc_lathe_post.nc": "f119fda61e796a4613b5c968f377f6f7a2ed740cf8b187e08267e1a6f0ff5974",
 }
 

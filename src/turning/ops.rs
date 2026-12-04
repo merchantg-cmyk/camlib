@@ -403,7 +403,8 @@ pub enum TurnOperation {
     /// (constant chip area: depth x sqrt(k / n)) from `z_start_mm` (plus two
     /// leads of run-up) to `z_end_mm`, the insert tip down to the root at
     /// `major_radius_mm - depth_mm`, infeeding along `infeed_angle_deg` (0
-    /// radial, 29.5 flank), then `spring_passes` at full depth.
+    /// radial, 29.5 modified flank; at most the flank, half the insert's
+    /// profile angle, #490), then `spring_passes` at full depth.
     Thread {
         id: String,
         tool: String,
@@ -741,6 +742,33 @@ pub struct TurnReport {
     /// failure. Ascending; ranges that meet are joined.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left_for_another_tool_z_mm: Vec<[f64; 2]>,
+    /// The z ranges of a thread's length (`z_end_mm`..`z_start_mm`) its
+    /// deepest pass does not meet the stock in hand (#492): no thread is cut
+    /// there (a relief groove it runs out into, a diameter turned below its
+    /// root). Ascending; ranges that meet are joined. A thread that meets
+    /// no stock at all is refused.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub thread_uncut_z_mm: Vec<[f64; 2]>,
+    /// A bore finish whose exit backed off the wall by less than the
+    /// setup's clearance (#493): the bar had less room than that in the
+    /// bore. Reported only then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_back_off: Option<ExitBackOff>,
+}
+
+/// How far a bore finish's exit backed off the wall (`TurnReport`), when
+/// it is less than the clearance asked.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ExitBackOff {
+    /// The back-off used toward the axis, mm (radius).
+    pub back_off_mm: f64,
+    /// The setup's clearance_mm, which the exit backs off by when it fits.
+    pub clearance_mm: f64,
+    /// Why: the room the bar has in the bore there, the largest back-off
+    /// the move checks admit for the exit and the way out (the back-off is
+    /// its middle).
+    pub room_mm: f64,
+    pub reason: String,
 }
 
 /// The exact stock change of one move: changed cells (ascending index) and
@@ -820,6 +848,26 @@ pub(super) fn hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     upper.pop();
     lower.extend(upper);
     lower
+}
+
+/// The part's bore as the checks compare tools with it (`Envelope::excess`),
+/// or None without one. A bore whose deepest point is on the part's back
+/// face (within the setup's tolerance: no wall is thinner) goes through the
+/// part (#493): past it there is no part, and a boring bar or drill may run
+/// out through the back face into the stock that is parted off.
+fn bore_envelope(job: &TurningJob) -> Result<Option<Envelope>, String> {
+    let tol = job.tolerance_mm;
+    job.bore
+        .as_ref()
+        .map(|b| {
+            let envelope = b.envelope(tol / 4.)?;
+            Ok(if b.z_range()[0] <= job.part.z_range()[0] + tol {
+                envelope.through()
+            } else {
+                envelope
+            })
+        })
+        .transpose()
 }
 
 /// The upper boundary of the stock's possible material as an envelope.
@@ -3388,6 +3436,153 @@ fn standing_face(stock: &TurnStock, [r0, r1]: [f64; 2]) -> Option<f64> {
     face.is_finite().then_some(face)
 }
 
+/// Which walls a blade's plunge cuts (#491): outside, the outer diameter
+/// beside it; inside a bore, the bore beside it; a face groove, the front
+/// face beside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BladeWalls {
+    Outside,
+    Inside,
+    Face,
+}
+
+/// How deep a blade's plunge is between the walls it cuts (#491): from its
+/// tip at the bottom of the plunge (`tip`: a radius, or a z for a face
+/// groove) to the highest stock standing over the blade's whole width
+/// `span` (z, or r for a face groove) and in the bins touching it on both
+/// sides, as `stock` holds it before the plunge, its possible bounds (the
+/// conservative side). None where no stock stands there.
+fn depth_between_walls(
+    stock: &TurnStock,
+    [lo, hi]: [f64; 2],
+    tip: f64,
+    walls: BladeWalls,
+) -> Option<(f64, f64)> {
+    let cells = stock.cells();
+    let held = |i: usize| cells[i].outer.upper_mm > cells[i].inner.lower_mm;
+    let wall = match walls {
+        BladeWalls::Outside | BladeWalls::Inside => {
+            let touching = (0..cells.len()).filter(|&i| {
+                let [a, b] = stock.bin(i);
+                held(i) && b >= lo && a <= hi
+            });
+            if walls == BladeWalls::Outside {
+                touching
+                    .map(|i| cells[i].outer.upper_mm)
+                    .fold(f64::NEG_INFINITY, f64::max)
+            } else {
+                touching
+                    .map(|i| cells[i].inner.lower_mm)
+                    .fold(f64::INFINITY, f64::min)
+            }
+        }
+        BladeWalls::Face => (0..cells.len())
+            .filter(|&i| held(i) && cells[i].outer.upper_mm >= lo && cells[i].inner.lower_mm <= hi)
+            .map(|i| stock.bin(i)[1])
+            .fold(f64::NEG_INFINITY, f64::max),
+    };
+    if !wall.is_finite() {
+        return None;
+    }
+    let depth = if walls == BladeWalls::Inside {
+        tip - wall
+    } else {
+        wall - tip
+    };
+    Some((depth, wall))
+}
+
+/// A grooving or parting blade is held to its declared depth (#491): the
+/// insert's `depth_mm` (`GrooveInsert`, `FaceGrooveInsert`) is how deep it
+/// reaches below the walls it cuts, whatever holder outline is declared
+/// behind it (camlib's rectangle for a blade is as wide as the blade, so it
+/// follows the blade down its own groove and bounds nothing). Each plunge
+/// `(span, tip)` is measured against the stock in hand before the
+/// operation's first move, and one deeper than the blade is refused.
+fn hold_blade_depth(
+    stock: &TurnStock,
+    id: &str,
+    tool: &TurningTool,
+    walls: BladeWalls,
+    plunges: &[([f64; 2], f64)],
+) -> Result<(), String> {
+    let (super::tool::Insert::Groove { depth_mm, .. }
+    | super::tool::Insert::FaceGroove { depth_mm, .. }) = tool.insert
+    else {
+        return Ok(());
+    };
+    for &(span, tip) in plunges {
+        let Some((deep, wall)) = depth_between_walls(stock, span, tip, walls) else {
+            continue;
+        };
+        if deep > depth_mm + 1e-9 {
+            let (along, at) = match walls {
+                BladeWalls::Face => ("r", format!("the face in hand stands at z {wall:.3}")),
+                BladeWalls::Inside => ("z", format!("the bore in hand is radius {wall:.3}")),
+                BladeWalls::Outside => {
+                    ("z", format!("the stock in hand stands to radius {wall:.3}"))
+                }
+            };
+            return Err(format!(
+                "{id}: the blade would cut {deep:.3} mm deep between the walls beside it ({at} over {along} {:.3}..{:.3}, its tip goes to {tip:.3}), deeper than tool {:?} reaches: its insert's depth_mm is {depth_mm}; use a blade that reaches at least {deep:.3} mm, or cut less deep",
+                span[0], span[1], tool.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Where a thread's deepest pass meets the stock in hand (#492), before the
+/// thread is cut: over the thread's length `[z_end, z_start]`, the bins in
+/// which stock may stand beyond the thread's root (outside: above
+/// `major - depth`; inside a bore: below the major radius the passes cut
+/// out to), by the stock's possible bounds. Returned: whether any does, the
+/// stretches of the length where none does (ascending, joined, clipped to
+/// the length), and the stock's furthest reach toward the thread over the
+/// length (the largest outer radius outside, the least bore inside; None
+/// where no stock stands at all).
+fn thread_meets_stock(
+    stock: &TurnStock,
+    [z_end, z_start]: [f64; 2],
+    root: f64,
+    internal: bool,
+) -> (bool, Vec<[f64; 2]>, Option<f64>) {
+    let cells = stock.cells();
+    let mut uncut: Vec<[f64; 2]> = vec![];
+    let (mut meets, mut reach) = (false, None::<f64>);
+    for (i, c) in cells.iter().enumerate() {
+        let [a, b] = stock.bin(i);
+        let (lo, hi) = (a.max(z_end), b.min(z_start));
+        if hi <= lo {
+            continue;
+        }
+        let held = c.outer.upper_mm > c.inner.lower_mm;
+        let cut = held
+            && if internal {
+                c.inner.lower_mm < root
+            } else {
+                c.outer.upper_mm > root
+            };
+        if held {
+            reach = Some(match (reach, internal) {
+                (None, true) => c.inner.lower_mm,
+                (None, false) => c.outer.upper_mm,
+                (Some(r), true) => r.min(c.inner.lower_mm),
+                (Some(r), false) => r.max(c.outer.upper_mm),
+            });
+        }
+        if cut {
+            meets = true;
+        } else {
+            match uncut.last_mut() {
+                Some(last) if (last[1] - lo).abs() <= 1e-9 => last[1] = hi,
+                _ => uncut.push([lo, hi]),
+            }
+        }
+    }
+    (meets, uncut, reach)
+}
+
 /// A rapid on trial (#468): planned if every check passes it, and
 /// otherwise undone as if it had never been planned (false). The checks
 /// are the rapid's own, unchanged.
@@ -3530,11 +3725,25 @@ impl<'a> TurnSession<'a> {
         let [z_lo, z_hi] = job.part.z_range();
         // The part in front of the chuck face, unless a declared grip says
         // the jaws hold it over part of its own length (#418).
-        if (job.chuck_z_mm > z_lo && job.grip.is_none())
-            || z_hi > job.stock.z_max_mm
-            || z_lo < job.stock.z_min_mm
-        {
-            return Err("the part must lie within the stock and in front of the chuck face; a part the jaws hold over part of its own length (a second chucking) declares that grip (TurningJob.grip)".into());
+        if job.chuck_z_mm > z_lo && job.grip.is_none() {
+            return Err(format!(
+                "the part's chuck-side end (z {z_lo}) is behind the chuck face (z {}): the part must lie in front of the chuck face; a part the jaws hold over part of its own length (a second chucking) declares that grip (TurningJob.grip)",
+                job.chuck_z_mm
+            ));
+        }
+        // Along z the part lies within the stock (across it: `within_stock`,
+        // below, once the stock's cells are there to compare with).
+        if z_hi > job.stock.z_max_mm {
+            return Err(format!(
+                "the part's front face (z {z_hi}) is in front of the stock's end (z {}): the part must lie within the stock",
+                job.stock.z_max_mm
+            ));
+        }
+        if z_lo < job.stock.z_min_mm {
+            return Err(format!(
+                "the part's chuck-side end (z {z_lo}) is behind the stock's end (z {}): the part must lie within the stock",
+                job.stock.z_min_mm
+            ));
         }
         // Face grooves lie within the flat front face (the profile's points at
         // the face z, from the axis out).
@@ -3564,11 +3773,7 @@ impl<'a> TurnSession<'a> {
             job,
             cancel,
             part: job.part.envelope(tol / 4.)?,
-            bore: job
-                .bore
-                .as_ref()
-                .map(|b| b.envelope(tol / 4.))
-                .transpose()?,
+            bore: bore_envelope(job)?,
             stock,
             events: vec![Event::WorkOffset { number: 1 }],
             deltas: vec![],
@@ -3587,6 +3792,10 @@ impl<'a> TurnSession<'a> {
         if let Some(grip) = &job.grip {
             grip.check(job, &planner.part, &planner.stock)?;
         }
+        // The part within the stock across z too (#482). After the grip,
+        // whose own refusals say more of a part larger than what the jaws
+        // close on.
+        super::chucking::within_stock(job, &planner.part, &planner.stock)?;
         Ok(Self {
             job,
             planner,
@@ -3742,6 +3951,20 @@ impl<'a> TurnSession<'a> {
                 "{id}: face grooving needs a face grooving insert, which only face grooving uses"
             ));
         }
+        // A boring tool on an outside operation (#493): named as that, not
+        // as a missing bore.
+        if geom.inner
+            && let Some(work) = match op {
+                TurnOperation::Face { .. } => Some("facing"),
+                TurnOperation::Rough { .. } => Some("outside roughing"),
+                TurnOperation::Finish { .. } => Some("outside finishing"),
+                _ => None,
+            }
+        {
+            return Err(format!(
+                "{id}: {work} needs an outside tool (side outer), and {tool_id:?} is a boring tool (side inner) that cuts only inside a bore; choose an outside tool for it, or bore with TurnBoreRough / TurnBoreFinish"
+            ));
+        }
         let mut report = TurnReport {
             id: id.clone(),
             passes: 0,
@@ -3757,6 +3980,8 @@ impl<'a> TurnSession<'a> {
                 .and_then(|m| m.max_hull_error_mm),
             left_for_another_setup_z_mm: vec![],
             left_for_another_tool_z_mm: vec![],
+            thread_uncut_z_mm: vec![],
+            exit_back_off: None,
         };
         if active.as_deref() != Some(tool_id.as_str()) {
             if active.is_some() {
@@ -3896,12 +4121,23 @@ impl<'a> TurnSession<'a> {
                 ..
             } => {
                 let feed = feed_of(*feed_mm_rev)?;
-                if !(stepdown_mm.is_finite() && *stepdown_mm > 0.)
-                    || *z_mm >= job.stock.z_max_mm
-                    || *z_mm < z_hi - tol
-                {
+                // Each fault named with its value and the limit (#478).
+                if !(stepdown_mm.is_finite() && *stepdown_mm > 0.) {
                     return Err(format!(
-                        "{id}: face z must be below the stock end and not into the part's front face; stepdown positive"
+                        "{id}: stepdown_mm {stepdown_mm} must be positive and finite"
+                    ));
+                }
+                let stock_end = job.stock.z_max_mm;
+                // A z_mm that is not a number is refused here too (before,
+                // it passed this check).
+                if z_mm.is_nan() || *z_mm >= stock_end {
+                    return Err(format!(
+                        "{id}: z_mm {z_mm} must be behind the stock's end (z {stock_end}): there is no stock to face at or in front of it"
+                    ));
+                }
+                if *z_mm < z_hi - tol {
+                    return Err(format!(
+                        "{id}: z_mm {z_mm} is behind the part's front face (z {z_hi}): facing there would cut into the part"
                     ));
                 }
                 let mut z = job.stock.z_max_mm;
@@ -4358,6 +4594,26 @@ impl<'a> TurnSession<'a> {
                 } else {
                     (bottom_radius_mm + rn, safe_r)
                 };
+                // Every plunge within the blade's declared depth (#491),
+                // before the first move: the blade spans its two noses'
+                // centres (the leading one at z) and a nose radius beyond,
+                // and its tip reaches the groove's bottom.
+                let plunges: Vec<([f64; 2], f64)> = (0..=n)
+                    .map(|k| {
+                        let z = if n == 0 {
+                            first
+                        } else {
+                            first + (last - first) * k as f64 / n as f64
+                        };
+                        ([z - rn, z + geom.blade.abs() + rn], *bottom_radius_mm)
+                    })
+                    .collect();
+                let walls = if inner {
+                    BladeWalls::Inside
+                } else {
+                    BladeWalls::Outside
+                };
+                hold_blade_depth(&planner.stock, &id, &setting.tool, walls, &plunges)?;
                 for k in 0..=n {
                     let z = if n == 0 {
                         first
@@ -4447,8 +4703,71 @@ impl<'a> TurnSession<'a> {
                         "{id}: threading needs a threading insert, z_end < z_start, a positive pitch, depth below the major radius, 1..200 passes and an infeed angle 0..45"
                     ));
                 }
+                // The infeed within the thread's flank (#490): radial (0),
+                // along the flank (half the insert's profile angle) or
+                // between, as the modified flank infeed threading-insert
+                // makers recommend, 1 to 5 degrees less than the flank
+                // (ISCAR, "General Thread" technical information sheet,
+                // "Infeed Methods": radial, flank, modified flank 1-5
+                // degrees, alternating flank; iscar.com eCatalog
+                // INFO/GENERAL THREAD.pdf, one page). Steeper than the
+                // flank, each pass's trailing flank stands outside the
+                // finished form (behind the last pass by more than the
+                // depth still to cut times the flank's tangent) and cuts
+                // the thread away there.
+                if let super::tool::Insert::Thread {
+                    profile_angle_deg, ..
+                } = setting.tool.insert
+                    && *infeed_angle_deg > profile_angle_deg / 2.
+                {
+                    return Err(format!(
+                        "{id}: infeed_angle_deg {infeed_angle_deg} is steeper than the thread's flank, half the insert's {profile_angle_deg} degree profile ({} degrees): every pass but the last would cut outside the finished thread form; infeed radially (0), along the flank ({}) or 1 to 5 degrees less than the flank (modified flank infeed, the usual choice)",
+                        profile_angle_deg / 2.,
+                        profile_angle_deg / 2.
+                    ));
+                }
                 let internal = geom.inner;
                 let root = major_radius_mm - depth_mm;
+                // The thread must cut the work (#492): its deepest pass
+                // (outside the root, inside the major radius) against the
+                // stock in hand over its length, before any move. One that
+                // meets no stock is refused; the stretches it does not
+                // meet are reported.
+                let (meets, uncut, reach) = thread_meets_stock(
+                    &planner.stock,
+                    [*z_end_mm, *z_start_mm],
+                    if internal { *major_radius_mm } else { root },
+                    internal,
+                );
+                if !meets {
+                    let stands = match (reach, internal) {
+                        (None, _) => "no stock stands there".to_string(),
+                        (Some(r), false) => {
+                            format!("the stock in hand there is at most diameter {:.3}", 2. * r)
+                        }
+                        (Some(r), true) => format!(
+                            "the bore in hand there is already diameter {:.3} or larger",
+                            2. * r
+                        ),
+                    };
+                    let (deepest, fix) = if internal {
+                        (
+                            *major_radius_mm,
+                            "bore to the thread's minor diameter first, or correct major_radius_mm",
+                        )
+                    } else {
+                        (
+                            root,
+                            "turn the diameter to the thread's major diameter first, or correct major_radius_mm",
+                        )
+                    };
+                    return Err(format!(
+                        "{id}: the thread never touches the work: its major diameter is {:.3} and its deepest pass reaches diameter {:.3}, but over z {z_end_mm:.3}..{z_start_mm:.3} {stands}; {fix}",
+                        2. * major_radius_mm,
+                        2. * deepest
+                    ));
+                }
+                report.thread_uncut_z_mm = uncut;
                 let (part, bore) = (planner.part.clone(), planner.bore.clone());
                 let (relieved_part, relieved_bore) = thread_relief(
                     op,
@@ -4708,7 +5027,55 @@ impl<'a> TurnSession<'a> {
                             amount_mm: None,
                         });
                     }
-                    let back = (low - job.clearance_mm).max(0.);
+                    // Off the wall by the clearance, toward the axis, and
+                    // out along the axis at that radius. Where the bar has
+                    // less room than that in the bore (its far side would
+                    // meet the opposite wall, #493), it backs off to the
+                    // middle of the room it has instead: the largest
+                    // back-off the move checks admit for the exit and the
+                    // way out, halved. Every move is still checked.
+                    let exit = |d: f64| {
+                        let back = (low - d).max(0.);
+                        [[pos[0] + (pos[1] - back), back], [z_start, back]]
+                    };
+                    let clear = |planner: &mut Planner<'_>, d: f64| -> Result<bool, String> {
+                        let mut scratch = report.clone();
+                        match planner.stand_over(&geom, &id, &exit(d), &mut scratch) {
+                            Ok(()) => Ok(true),
+                            Err(error) if error == CANCELLED => Err(error),
+                            Err(_) => Ok(false),
+                        }
+                    };
+                    let mut off = job.clearance_mm;
+                    if !clear(planner, off)? {
+                        let (mut lo, mut hi, mut room) = (0., off, None);
+                        for _ in 0..40 {
+                            let mid = 0.5 * (lo + hi);
+                            if clear(planner, mid)? {
+                                room = Some(mid);
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        // No room worth backing off into: the clearance's
+                        // exit, refused by the move checks in their words.
+                        if let Some(room) = room
+                            && 0.5 * room > tol
+                        {
+                            off = 0.5 * room;
+                            report.exit_back_off = Some(ExitBackOff {
+                                back_off_mm: off,
+                                clearance_mm: job.clearance_mm,
+                                room_mm: room,
+                                reason: format!(
+                                    "the bar has {room:.3} mm of room toward the axis in the bore here, less than the clearance ({} mm): the exit backs off to the middle of it",
+                                    job.clearance_mm
+                                ),
+                            });
+                        }
+                    }
+                    let back = (low - off).max(0.);
                     // At 45 degrees toward the axis and the front, off the wall
                     // and any step or bottom the cut ended at.
                     planner.emit(
@@ -4815,6 +5182,27 @@ impl<'a> TurnSession<'a> {
                     )
                 };
                 let bottom = bottom_z_mm + rn;
+                // Every plunge within the blade's declared depth (#491),
+                // before the first move: from the face in hand beside the
+                // blade (its two noses' centres at v and v + blade, and a
+                // nose radius beyond) to its tip at the groove's bottom.
+                let plunges: Vec<([f64; 2], f64)> = (0..=n)
+                    .map(|k| {
+                        let v = if n == 0 {
+                            first
+                        } else {
+                            first + (last - first) * k as f64 / n as f64
+                        };
+                        ([v - rn, v + geom.blade + rn], *bottom_z_mm)
+                    })
+                    .collect();
+                hold_blade_depth(
+                    &planner.stock,
+                    &id,
+                    &setting.tool,
+                    BladeWalls::Face,
+                    &plunges,
+                )?;
                 let entry = face.max(job.stock.z_max_mm) + rn + job.clearance_mm;
                 for k in 0..=n {
                     let v = if n == 0 {
@@ -4988,6 +5376,17 @@ impl<'a> TurnSession<'a> {
                 } else {
                     z_mm - rn
                 };
+                // Within the blade's declared depth (#491), before the
+                // first move: from the walls beside it to its tip, a nose
+                // radius past the axis.
+                let span = [u.min(u + geom.blade) - rn, u.max(u + geom.blade) + rn];
+                hold_blade_depth(
+                    &planner.stock,
+                    &id,
+                    &setting.tool,
+                    BladeWalls::Outside,
+                    &[(span, -rn)],
+                )?;
                 approach(&mut *planner, &mut report, [u, safe_r])?;
                 // The feed starts at the stock in hand under the blade
                 // (#468), not at the bar.
@@ -5408,11 +5807,7 @@ impl TurnReplay {
         let tol = job.tolerance_mm;
         Ok(Self {
             part: Some(job.part.envelope(tol / 4.)?),
-            bore: job
-                .bore
-                .as_ref()
-                .map(|b| b.envelope(tol / 4.))
-                .transpose()?,
+            bore: bore_envelope(&job)?,
             stock: Some(TurnStock::new(job.stock.clone())?),
             geometry: job.tools.iter().map(|_| None).collect(),
             job,
@@ -5517,6 +5912,8 @@ impl TurnReplay {
                     max_model_hull_error_mm: None,
                     left_for_another_setup_z_mm: vec![],
                     left_for_another_tool_z_mm: vec![],
+                    thread_uncut_z_mm: vec![],
+                    exit_back_off: None,
                 };
                 planner.position = [start[2] - geom.tip[0], start[0] - geom.tip[1]];
                 // Read back, the regroup goes where the posted program writes
@@ -5574,6 +5971,8 @@ impl TurnReplay {
                     .and_then(|m| m.max_hull_error_mm),
                 left_for_another_setup_z_mm: vec![],
                 left_for_another_tool_z_mm: vec![],
+                thread_uncut_z_mm: vec![],
+                exit_back_off: None,
             };
             // Program point to nose center: a translation, the arc's center
             // with it.
@@ -6813,6 +7212,316 @@ mod tests {
         assert_eq!(report["gouge"]["definite_cells"], 0, "{report}");
     }
 
+    /// A lathe plan posted through the Rust post (`gcode::post_program`,
+    /// which decodes every block and compares it with its event) on the
+    /// regroup fixture's lathe (X in diameter), with the plan's own tools and
+    /// tip-kept tool changes: the program's lines.
+    fn posted_blocks(plan: &TurnPlan, j: &TurningJob) -> Vec<String> {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../fixtures/posts/rust/lathe-regroup.json"))
+                .unwrap();
+        let mut machine = fixture["machine"].clone();
+        machine["tool_change_position_mode"] = "preserve_tip".into();
+        machine
+            .as_object_mut()
+            .unwrap()
+            .remove("tool_change_tip_within_mm");
+        // Spindle-synchronized threading, as LinuxCNC writes it (G33 K).
+        machine["dialect"]["commands"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"effect": "thread_synchronized", "code": "G33"}));
+        machine["tools"] = j
+            .tools
+            .iter()
+            .zip(&plan.tools)
+            .map(|(t, proxy)| {
+                serde_json::json!({
+                    "tool": t.tool.id, "number": t.number, "length_register": t.offset,
+                    "gauge_length_mm": proxy.gauge_length_mm, "position_after_mm": null,
+                    "diameter_register": null,
+                })
+            })
+            .collect();
+        let mut program = fixture["program"].clone();
+        let [r, z] = j.initial_position_mm;
+        program["initial_position_mm"] = serde_json::json!([r, 0., z]);
+        program["tools"] = serde_json::to_value(&plan.tools).unwrap();
+        program["events"] = serde_json::to_value(&plan.events).unwrap();
+        let input = serde_json::json!({"program": program, "machine": machine}).to_string();
+        let report = crate::gcode::post_program(&input, &std::sync::atomic::AtomicBool::new(false))
+            .unwrap_or_else(|e| panic!("posting: {e}"));
+        let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+        report["program"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    /// The (radius, z) each motion block of a posted lathe program ends at,
+    /// read from its words alone (X a diameter, modal X and Z), with its G
+    /// word (modal).
+    fn read_blocks(lines: &[String]) -> Vec<(u32, [f64; 2])> {
+        let (mut g, mut at) = (0, [f64::NAN, f64::NAN]);
+        let mut out = vec![];
+        for line in lines {
+            let mut moved = false;
+            // Words only: comments (in parentheses) dropped.
+            let mut nested = 0;
+            let words: String = line
+                .chars()
+                .filter(|c| match c {
+                    '(' => {
+                        nested += 1;
+                        false
+                    }
+                    ')' => {
+                        nested -= 1;
+                        false
+                    }
+                    _ => nested == 0,
+                })
+                .collect();
+            for word in words.split_whitespace() {
+                let (letter, value) = word.split_at(1);
+                match letter {
+                    "G" => {
+                        if let Ok(v) = value.parse::<u32>()
+                            && matches!(v, 0..=3 | 32 | 33)
+                        {
+                            g = v;
+                        }
+                    }
+                    "X" => {
+                        at[0] = value.parse::<f64>().unwrap() / 2.;
+                        moved = true;
+                    }
+                    "Z" => {
+                        at[1] = value.parse::<f64>().unwrap();
+                        moved = true;
+                    }
+                    _ => {}
+                }
+            }
+            if moved {
+                out.push((g, at));
+            }
+        }
+        out
+    }
+
+    /// The shaft of `job` with an M30 x 2 thread (60 degree insert) cut
+    /// from its shoulder, infeeding at `infeed_angle_deg`.
+    fn thread_job(infeed_angle_deg: f64) -> TurningJob {
+        let mut j = job();
+        j.tools.push(TurnToolSetting {
+            tool: test_tool(
+                "thread60".into(),
+                Insert::Thread {
+                    profile_angle_deg: 60.,
+                    depth_mm: 3.,
+                },
+                0.1,
+                TurnSide::Outer,
+                Hand::Right,
+                16.,
+                60.,
+                0.,
+            ),
+            number: 3,
+            offset: 3,
+            carriage_to_tip_mm: None,
+        });
+        j.operations.push(TurnOperation::Thread {
+            id: "thread".into(),
+            tool: "thread60".into(),
+            z_start_mm: -20.,
+            z_end_mm: -38.,
+            major_radius_mm: 15.,
+            pitch_mm: 2.,
+            depth_mm: 1.227,
+            passes: 6,
+            infeed_angle_deg,
+            spring_passes: 1,
+            rpm: 600.,
+            surface_speed_m_min: None,
+        });
+        j
+    }
+
+    #[test]
+    fn a_thread_infeed_is_held_within_the_flank() {
+        // #490: radial (0), modified flank (camlib's default 29.5) and along
+        // the flank (30, half the 60 degree profile) are released, and read
+        // back from the posted program every pass lies within the finished
+        // thread form: behind or ahead of the last pass along z by no more
+        // than the depth still to cut times the flank's tangent (the
+        // words' last decimal allowed).
+        for infeed in [0., 29.5, 30.] {
+            let j = thread_job(infeed);
+            let plan = plan(&j).unwrap();
+            let passes: Vec<[f64; 2]> = read_blocks(&posted_blocks(&plan, &j))
+                .into_iter()
+                .filter(|(g, _)| *g == 33)
+                .map(|(_, p)| p)
+                .collect();
+            assert_eq!(passes.len(), 7, "{infeed}: {passes:?}");
+            let last = passes[passes.len() - 1];
+            for p in &passes {
+                let still = p[0] - last[0];
+                let off = (p[1] - last[1]).abs();
+                assert!(
+                    still >= -1e-4 && off <= still * 30f64.to_radians().tan() + 2e-4,
+                    "{infeed}: pass {p:?} outside the form of the last {last:?}"
+                );
+            }
+        }
+        // Steeper than the flank: refused before any move, naming both
+        // angles (before, 45 was released and cut the form away).
+        for infeed in [30.5, 45.] {
+            let error = plan_err(&thread_job(infeed));
+            assert!(
+                error.starts_with(&format!(
+                    "thread: infeed_angle_deg {infeed} is steeper than the thread's flank, half the insert's 60 degree profile (30 degrees)"
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    /// One grooving blade `depth_mm` deep (camlib's rectangle holder, as
+    /// wide as the blade) and one operation of it, on the grooved shaft of
+    /// `groove_job` with the bar already turned to radius 15.3.
+    fn blade_job(depth_mm: f64, op: TurnOperation) -> TurningJob {
+        let mut j = groove_job();
+        j.stock.outer_radius_mm = 15.3;
+        let mut setting = j.tools[1].clone();
+        setting.tool.insert = Insert::Groove {
+            width_mm: 2.,
+            depth_mm,
+        };
+        rebuild_holder(&mut setting.tool, 2., 60., 0.);
+        j.tools = vec![setting];
+        j.operations = vec![op];
+        j
+    }
+
+    #[test]
+    fn a_blade_is_held_to_its_declared_depth() {
+        // #491: a blade sent deeper than its declared depth breaks. The
+        // rectangle holder follows the blade down its own kerf, so nothing
+        // but the declared depth bounds it.
+        let groove = TurnOperation::Groove {
+            id: "groove".into(),
+            tool: "groove3".into(),
+            z_from_mm: -25.,
+            z_to_mm: -28.,
+            bottom_radius_mm: 12.,
+            peck_mm: None,
+            overlap_mm: 0.2,
+            feed_mm_rev: 0.05,
+            rpm: 800.,
+            surface_speed_m_min: None,
+        };
+        let part_off = TurnOperation::PartOff {
+            id: "part_off".into(),
+            tool: "groove3".into(),
+            z_mm: -40.,
+            peck_mm: None,
+            feed_mm_rev: 0.05,
+            rpm: 800.,
+            surface_speed_m_min: None,
+        };
+        // Between the bar's walls (radius 15.3): the groove's bottom at
+        // radius 12, 3.3 deep; parting off to a nose radius past the axis,
+        // 15.5 deep.
+        for (op, needed) in [(groove, 3.3), (part_off, 15.5)] {
+            let id = op.id().to_string();
+            // A blade that reaches as deep is released; read back from the
+            // posted program, its deepest feed ends that deep below the
+            // bar and no deeper than the blade.
+            let j = blade_job(needed, op.clone());
+            let plan = plan(&j).unwrap();
+            let blocks = read_blocks(&posted_blocks(&plan, &j));
+            let deepest = blocks
+                .iter()
+                .filter(|(g, _)| *g == 1)
+                .map(|(_, p)| p[0])
+                .fold(f64::INFINITY, f64::min);
+            let deep = 15.3 - deepest;
+            assert!((deep - needed).abs() < 1e-3, "{id}: {deep} {blocks:?}");
+            assert!(deep <= needed + 1e-3, "{id}: {deep}");
+            // A blade 0.1 mm shorter is refused before any move, with the
+            // depth asked and the blade's.
+            let error = plan_err(&blade_job(needed - 0.1, op));
+            assert!(
+                error.starts_with(&format!("{id}: the blade would cut {needed:.3} mm deep"))
+                    && error.contains(&format!("its insert's depth_mm is {}", needed - 0.1)),
+                "{error}"
+            );
+        }
+        // Face grooving: the ring r 4..7, 3 mm deep in the faced front.
+        let face_groove = |depth_mm: f64| {
+            let mut j = job();
+            j.part.points = vec![[0., 0., 0.], [12., 0., 0.], [12., -40., 0.]];
+            j.stock.z_max_mm = 0.;
+            j.stock.outer_radius_mm = 12.;
+            j.face_grooves = vec![FaceGroove {
+                inner_radius_mm: 4.,
+                outer_radius_mm: 7.,
+                bottom_z_mm: -3.,
+            }];
+            j.tools = vec![TurnToolSetting {
+                tool: test_tool(
+                    "face_groove".into(),
+                    Insert::FaceGroove {
+                        width_mm: 2.,
+                        depth_mm,
+                    },
+                    0.2,
+                    TurnSide::Outer,
+                    Hand::Right,
+                    2.,
+                    40.,
+                    0.,
+                ),
+                number: 8,
+                offset: 8,
+                carriage_to_tip_mm: None,
+            }];
+            j.operations = vec![TurnOperation::FaceGroove {
+                id: "fg".into(),
+                tool: "face_groove".into(),
+                inner_radius_mm: 4.,
+                outer_radius_mm: 7.,
+                bottom_z_mm: -3.,
+                peck_mm: None,
+                overlap_mm: 0.2,
+                feed_mm_rev: 0.03,
+                rpm: 600.,
+                surface_speed_m_min: None,
+            }];
+            j
+        };
+        let j = face_groove(3.);
+        let plan = plan(&j).unwrap();
+        let blocks = read_blocks(&posted_blocks(&plan, &j));
+        let deepest = blocks
+            .iter()
+            .filter(|(g, _)| *g == 1)
+            .map(|(_, p)| p[1])
+            .fold(f64::INFINITY, f64::min);
+        assert!((0. - deepest - 3.).abs() < 1e-3, "{deepest} {blocks:?}");
+        let error = plan_err(&face_groove(2.9));
+        assert!(
+            error.starts_with("fg: the blade would cut 3.000 mm deep")
+                && error.contains("the face in hand stands at z 0.000"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn single_point_threading() {
         let mut j = job();
@@ -6881,6 +7590,98 @@ mod tests {
                     (c.outer.lower_mm - (15. - 1.227)).abs() < 1e-6,
                     "{z0} {c:?}"
                 );
+            }
+        }
+    }
+
+    /// The shaft of `job` (faced, roughed and finished) with `points` as
+    /// its profile, then a 60 degree thread of pitch 2 and depth 1.227 from
+    /// the shoulder at z -20 to z -38 at `major_radius_mm`.
+    fn thread_over(points: Vec<[f64; 3]>, major_radius_mm: f64) -> TurningJob {
+        let mut j = job();
+        j.part.points = points;
+        j.tools.push(TurnToolSetting {
+            tool: test_tool(
+                "thread60".into(),
+                Insert::Thread {
+                    profile_angle_deg: 60.,
+                    depth_mm: 3.,
+                },
+                0.1,
+                TurnSide::Outer,
+                Hand::Right,
+                16.,
+                60.,
+                0.,
+            ),
+            number: 3,
+            offset: 3,
+            carriage_to_tip_mm: None,
+        });
+        j.operations.push(TurnOperation::Thread {
+            id: "thread".into(),
+            tool: "thread60".into(),
+            z_start_mm: -20.,
+            z_end_mm: -38.,
+            major_radius_mm,
+            pitch_mm: 2.,
+            depth_mm: 1.227,
+            passes: 6,
+            infeed_angle_deg: 29.5,
+            spring_passes: 1,
+            rpm: 600.,
+            surface_speed_m_min: None,
+        });
+        j
+    }
+
+    #[test]
+    fn a_thread_must_cut_the_work() {
+        // #492. The independent check is the part's profile: the shaft is
+        // finished to it (allowance 0) before the thread, so the thread's
+        // root meets the stock exactly where the profile stands above it.
+        // The shaft, its first 8 mm behind the shoulder at radius `front`.
+        let shaft = |front: f64| {
+            let mut points = vec![[0., 0., 0.], [10., 0., 0.], [10., -20., 0.]];
+            if front != 15. {
+                points.extend([[front, -20., 0.], [front, -28., 0.], [15., -28., 0.]]);
+            } else {
+                points.push([15., -20., 0.]);
+            }
+            points.push([15., -40., 0.]);
+            points
+        };
+        // An M30 x 2 on the 30 mm diameter: cut over its whole length.
+        let whole = thread_over(shaft(15.), 15.);
+        let report = plan(&whole).unwrap().reports[3].clone();
+        assert!(report.thread_uncut_z_mm.is_empty(), "{report:?}");
+        // Its first 8 mm turned to diameter 26, below the root (diameter
+        // 27.546): released, and the stretch it does not cut reported.
+        let part = thread_over(shaft(13.), 15.);
+        let report = plan(&part).unwrap().reports[3].clone();
+        assert_eq!(report.thread_uncut_z_mm.len(), 1, "{report:?}");
+        let [lo, hi] = report.thread_uncut_z_mm[0];
+        // The profile is below the root from z -28 (the step's corner, a
+        // stock bin either way) to the shoulder at -20.
+        assert!((lo + 28.).abs() <= 0.25 + 1e-9 && hi == -20., "{lo} {hi}");
+        // A major diameter of 34 on the 30 mm diameter: the root (diameter
+        // 31.546) is above the stock everywhere. Before, released with no
+        // finding: now refused before any move, with both diameters.
+        let air = thread_over(shaft(15.), 17.);
+        let error = plan_err(&air);
+        assert!(
+            error.starts_with("thread: the thread never touches the work: its major diameter is 34.000 and its deepest pass reaches diameter 31.546, but over z -38.000..-20.000 the stock in hand there is at most diameter 30.000"),
+            "{error}"
+        );
+        // The finished stock the thread meets, read bin by bin, stands
+        // nowhere above that root.
+        let mut before = air.clone();
+        before.operations.pop();
+        let stock = plan(&before).unwrap().stock;
+        for (i, c) in stock.cells().iter().enumerate() {
+            let [z0, z1] = stock.bin(i);
+            if z1 > -38. && z0 < -20. {
+                assert!(c.outer.upper_mm <= 17. - 1.227, "{z0}: {c:?}");
             }
         }
     }
@@ -7812,6 +8613,56 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
     }
 
     #[test]
+    fn a_face_refused_for_its_z_or_stepdown_says_which_and_the_limit() {
+        // #478: one message covered three faults and gave no numbers.
+        let with = |z: f64, step: f64| {
+            let mut j = job();
+            j.operations.truncate(1);
+            if let TurnOperation::Face {
+                z_mm, stepdown_mm, ..
+            } = &mut j.operations[0]
+            {
+                *z_mm = z;
+                *stepdown_mm = step;
+            }
+            j
+        };
+        let end = job().stock.z_max_mm;
+        assert!(
+            end > 0.,
+            "the bar's end is in front of the part's face (z 0)"
+        );
+        // As it was: the part's own front face plans.
+        assert!(plan(&with(0., 1.)).is_ok());
+        // At or in front of the bar's end: nothing to face.
+        for z in [end, end + 8.] {
+            assert_eq!(
+                plan_err(&with(z, 1.)),
+                format!(
+                    "face: z_mm {z} must be behind the stock's end (z {end}): there is no stock to face at or in front of it"
+                )
+            );
+        }
+        assert!(plan_err(&with(f64::NAN, 1.)).contains("must be behind the stock's end"));
+        // Into the part (behind the jaws' face it is the chucking's refusal).
+        for z in [-0.5, -40.] {
+            assert_eq!(
+                plan_err(&with(z, 1.)),
+                format!(
+                    "face: z_mm {z} is behind the part's front face (z 0): facing there would cut into the part"
+                )
+            );
+        }
+        // The stepdown.
+        for step in [0., -1., f64::NAN] {
+            assert_eq!(
+                plan_err(&with(0., step)),
+                format!("face: stepdown_mm {step} must be positive and finite")
+            );
+        }
+    }
+
+    #[test]
     fn wear_compensation_turns_on_over_the_entry_and_off_before_the_retract() {
         let mut j = job();
         if let TurnOperation::Finish { compensation, .. } = &mut j.operations[2] {
@@ -7870,6 +8721,79 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
 
     fn plan_err(j: &TurningJob) -> String {
         plan(j).err().unwrap()
+    }
+
+    #[test]
+    fn a_part_larger_than_its_stock_is_refused_with_the_radius_and_where() {
+        // #482: only the z ranges were compared, so a bar thinner than the
+        // part planned and posted. The fixture's part is radius 10 from z 0
+        // to z -20 and radius 15 from there to z -40, in a bar of radius 20.
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let new = |j: &TurningJob| TurnSession::new(j, &never).map(|_| ()).err();
+        let bar = |radius: f64| {
+            let mut j = job();
+            j.stock.outer_radius_mm = radius;
+            j
+        };
+        // As it was: a bar larger than the part, and one of the part's own
+        // largest radius, plan.
+        assert!(plan(&job()).is_ok());
+        assert_eq!(new(&bar(15.)), None);
+        // Thinner than the part: refused before any move, at the first
+        // stretch where the part is more than the bar.
+        for radius in [12., 8.] {
+            assert_eq!(
+                plan_err(&bar(radius)),
+                format!(
+                    "the part reaches radius 15 between z -40 and z -39.75, more than the stock's radius {radius} there: the part must lie within the stock; use stock at least as large as the part (outer_radius_mm), or correct where the part sits"
+                )
+            );
+        }
+        // Stock that is not a bar is compared stretch by stretch: one that
+        // is the part's own radius everywhere passes; one thinner than the
+        // part over the front 20 mm is refused there, though its largest
+        // radius covers the part's.
+        let stepped = |front: f64| {
+            let mut j = bar(15.);
+            j.stock.sections = vec![
+                crate::turning::stock::TurnStockSection {
+                    z_mm: [-60., -20.],
+                    outer_mm: [15., 15.],
+                    inner_mm: [0., 0.],
+                },
+                crate::turning::stock::TurnStockSection {
+                    z_mm: [-20., 2.],
+                    outer_mm: [front, front],
+                    inner_mm: [0., 0.],
+                },
+            ];
+            j
+        };
+        assert_eq!(new(&stepped(10.)), None);
+        assert_eq!(
+            new(&stepped(8.)).unwrap(),
+            "the part reaches radius 10 between z -20 and z -19.75, more than the stock's radius 8 there: the part must lie within the stock; use stock at least as large as the part (outer_radius_mm), or correct where the part sits"
+        );
+        // Along z each fault is its own refusal, with both z values.
+        let mut j = job();
+        j.chuck_z_mm = -30.;
+        assert_eq!(
+            plan_err(&j),
+            "the part's chuck-side end (z -40) is behind the chuck face (z -30): the part must lie in front of the chuck face; a part the jaws hold over part of its own length (a second chucking) declares that grip (TurningJob.grip)"
+        );
+        let mut j = job();
+        j.stock.z_max_mm = -1.;
+        assert_eq!(
+            plan_err(&j),
+            "the part's front face (z 0) is in front of the stock's end (z -1): the part must lie within the stock"
+        );
+        let mut j = job();
+        j.stock.z_min_mm = -35.;
+        j.chuck_z_mm = -45.;
+        assert_eq!(
+            plan_err(&j),
+            "the part's chuck-side end (z -40) is behind the stock's end (z -35): the part must lie within the stock"
+        );
     }
 
     #[test]
@@ -9109,11 +10033,32 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         );
         // The geometry is checked whatever the premises say: backing 2 mm
         // off the wall of the Ø6.5 bore puts the far side of the Ø5 round
-        // into the opposite wall.
+        // into the opposite wall. (The finish's exit used to back off by the
+        // setup's clearance and was refused here; it now backs off into the
+        // room the bar has, #493, so a roughing retract the job declares
+        // shows it.)
         let mut wide = solid_bar_job(20., 5.5);
         wide.clearance_mm = 2.;
+        let exit = plan(&wide)
+            .unwrap()
+            .events
+            .iter()
+            .find_map(|e| match e {
+                Event::Motion { motion }
+                    if motion.operation == "bore_finish" && motion.kind == MoveKind::Retract =>
+                {
+                    Some(motion.curve.start()[0] - motion.curve.end()[0])
+                }
+                _ => None,
+            })
+            .unwrap();
+        // Within the 1.5 mm the Ø5 bar has across the Ø6.5 bore.
+        assert!(exit > 0.1 && exit < 1.5, "{exit}");
+        if let TurnOperation::BoreRough { retract_mm, .. } = &mut wide.operations[0] {
+            *retract_mm = 2.;
+        }
         let err = plan_err(&wide);
-        assert!(err.contains("bore_finish: the insert would cut"), "{err}");
+        assert!(err.contains("bore_rough: the insert would cut"), "{err}");
         // A head that fouls: 7 degrees below the side edge clears a bore's
         // curvature down to Ø7.47 only. Declared for Ø5.5 it contradicts
         // itself; declared honestly (Ø7.6) it is refused in the Ø6.5 bore.

@@ -80,6 +80,10 @@ pub struct ChamferPlan {
     tip_radius: f64,
     entries_checked: bool,
     report: ChamferReport,
+    /// A tip deeper below the original stock top than the flutes reach
+    /// (`prepare_with_stock`): each feed move's depth is checked against
+    /// the committed stock instead (`reach::MoveDepth`).
+    move_depth: Option<crate::reach::MoveDepth>,
 }
 fn region(source: &PlanarRegion, components: Vec<Component>) -> PlanarRegion {
     PlanarRegion {
@@ -180,6 +184,48 @@ impl ChamferPlan {
         spec: &StockSpec,
         initial: Vec3,
         first_id: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        Self::prepare_depth(op, assembly, spec, initial, first_id, false, cancel)
+    }
+    /// Plans against the stock the earlier operations left (#496). A chamfer
+    /// on an edge of a lower floor, cleared already, puts the tip further
+    /// below the original stock top than the flutes reach, though the
+    /// cutter meets only the stock at that floor. Then, as `Parallel` and
+    /// `Waterline` do (#161), every feed move is checked instead: the parts
+    /// above the flutes (neck, shank, holder) must stay above the committed
+    /// stock within their reach, or the move is refused naming the part,
+    /// the stock's top and the tip. The flutes' own reach stays with the
+    /// stock sweep.
+    pub fn prepare_with_stock(
+        op: ChamferOperation,
+        assembly: &ToolAssembly,
+        stock: &Stock,
+        initial: Vec3,
+        first_id: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        let spec = stock.spec();
+        let mut plan = Self::prepare_depth(op, assembly, spec, initial, first_id, true, cancel)?;
+        let tip = plan.report.tool_tip_target_z_mm;
+        if spec.max_mm[2] - tip > assembly.cutter.cutting_length_mm - 16. * plan.op.tolerance_mm {
+            plan.move_depth = Some(crate::reach::MoveDepth::new(
+                &plan.op.id,
+                assembly,
+                plan.op.tolerance_mm,
+            )?);
+        }
+        Ok(plan)
+    }
+    /// `per_move_depth`: the depth below the stock top is checked on every
+    /// feed move against the committed stock (`move_depth`), not here.
+    fn prepare_depth(
+        op: ChamferOperation,
+        assembly: &ToolAssembly,
+        spec: &StockSpec,
+        initial: Vec3,
+        first_id: u64,
+        per_move_depth: bool,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
         if cancel.is_cancelled() {
@@ -291,7 +337,7 @@ impl ChamferPlan {
                     ),
                 ),
                 (
-                    spec.max_mm[2] - tip <= cutter.cutting_length_mm - guard,
+                    per_move_depth || spec.max_mm[2] - tip <= cutter.cutting_length_mm - guard,
                     crate::reach::ReachRefusal::cutting_length(
                         &op.id,
                         &op.tool,
@@ -563,6 +609,7 @@ impl ChamferPlan {
             tip_radius: tip_diameter_mm / 2.,
             entries_checked: false,
             report,
+            move_depth: None,
         })
     }
     pub fn report(&self) -> &ChamferReport {
@@ -637,6 +684,11 @@ impl ChamferPlan {
             self.report.entry_checked_from_generation = Some(stock.generation());
         }
         let m = self.motion.next(stock, cancel)?;
+        if let (Some(motion), Some(depth)) = (&m, &self.move_depth) {
+            // The parts above the flutes stay above the committed stock
+            // under them: the pass cuts no deeper than the flutes reach.
+            depth.check(motion, stock, cancel)?;
+        }
         self.report.cut_edges_emitted = self.motion.cuts;
         self.report.loops_completed = self.motion.closed_loops;
         Ok(m)

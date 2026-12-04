@@ -364,9 +364,15 @@ arcs.
   refused.
 - `join_tolerance_mm` is how far apart two ends may be and still be one
   corner. There is no default. The largest gap closed becomes the region's
-  `boundary_error_mm`, which the cut adds to its allowance. An end with
-  nothing to join, or three ends at one point, is refused with the entity and
-  the point.
+  `boundary_error_mm`, which the cut adds to its allowance (the cut's
+  `boundary_tolerance_mm` must hold twice it twice: a refusal names the
+  value needed). An end with nothing to join, or three ends at one point, is
+  refused with the entity and the point; an outline drawn twice (two
+  coincident circles, a copied polyline) is refused naming both entities.
+- Only closed outlines are cut. An open line, such as a slit drawn on its
+  centre line, is not cut and is refused as an open outline: draw a slit as
+  a closed slot wider than the kerf and the leads need, or leave its layer
+  out with `layers=`.
 - Splines, ellipses, blocks, hatches and anything off the Z = 0 plane are
   refused by name (explode them to lines and arcs in the drawing). Text and
   dimensions are refused too unless their types are listed in `ignore=`;

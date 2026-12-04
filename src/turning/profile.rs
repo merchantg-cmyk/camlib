@@ -705,6 +705,9 @@ pub struct Envelope {
     /// The chain's z order: +1 never decreasing, -1 never increasing, 0
     /// neither (queries then scan every point).
     order: i8,
+    /// A bore through the part (#493): past its deepest point is the part's
+    /// back face and no part beyond it, not the bottom of a blind hole.
+    through: bool,
 }
 
 impl Envelope {
@@ -718,7 +721,19 @@ impl Envelope {
         } else {
             0
         };
-        Self { points, order }
+        Self {
+            points,
+            order,
+            through: false,
+        }
+    }
+    /// This bore envelope as a bore through the part (#493): its deepest
+    /// point is on the part's back face, and `excess` finds no part past
+    /// it (a boring bar or drill runs out through the back face into what
+    /// is parted off), instead of a hole's bottom.
+    pub fn through(mut self) -> Self {
+        self.through = true;
+        self
     }
     pub fn points(&self) -> &[[f64; 2]] {
         &self.points
@@ -827,15 +842,19 @@ impl Envelope {
                 x[1] = f(x[1]);
             }
         }
-        Envelope::new(points)
+        Envelope {
+            through: self.through,
+            ..Envelope::new(points)
+        }
     }
     /// For an envelope that is a bore (the radius of a hole over z, from
     /// its deepest point to the front face): how far a convex polygon (the
     /// +r half of a tool on the axis) reaches beyond the bore dilated by
     /// `tol`, compared at every breakpoint (exact for piecewise linear
     /// shapes). In front of the bore there is no material; past its
-    /// deepest point the hole has no radius. Positive: the tool would cut
-    /// the part outside its bore.
+    /// deepest point the hole has no radius, or, through the part
+    /// (`through`), there is no part. Positive: the tool would cut the part
+    /// outside its bore.
     pub fn excess(&self, polygon: &[[f64; 2]], tol: f64) -> f64 {
         let (lo, hi) = polygon
             .iter()
@@ -852,7 +871,7 @@ impl Envelope {
             if u > front {
                 f64::INFINITY
             } else if u < deepest {
-                0.
+                if self.through { f64::INFINITY } else { 0. }
             } else {
                 self.radius_at(u).unwrap_or(0.)
             }

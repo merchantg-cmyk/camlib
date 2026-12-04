@@ -9,6 +9,20 @@
 //! the material the operation can meet. Stock only loses material, so a rapid
 //! at or descending to a height above that top cannot touch stock.
 
+/// The refusal of a floor outside the stock's Z range: at or above the stock
+/// top there is no stock above it for the operation to remove (#496: "floor
+/// 20 must be within 0..20" said neither); below the bottom it is below the
+/// stock.
+pub(crate) fn floor_outside_stock(floor: f64, bottom: f64, top: f64) -> String {
+    if floor >= top {
+        format!(
+            "floor_z_mm {floor} is not below the stock top {top}: there is no stock above it for this operation to remove; lower floor_z_mm, or leave the operation out"
+        )
+    } else {
+        format!("floor_z_mm {floor} is below the stock bottom {bottom}; raise floor_z_mm")
+    }
+}
+
 /// Resolved heights for one operation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Heights {

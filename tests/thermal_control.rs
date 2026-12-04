@@ -508,7 +508,10 @@ fn what_the_controller_cannot_form_is_refused() {
     }]);
     let e = refused(slot.clone(), serde_json::json!({}));
     assert!(e.contains("narrower than the kerf"), "{e}");
-    plan(operation(slot, serde_json::json!({"compensation": "computer"}))).unwrap();
+    // Nor is it cut with the computed offset: its path ran across the
+    // slot's mouth and left the slot uncut (#487).
+    let e = plan(operation(slot, serde_json::json!({"compensation": "computer"}))).unwrap_err();
+    assert!(e.contains("kerf cannot reach") && e.contains("its opening is 1.000 mm"), "{e}");
     // An acute corner whose extended join reaches a neighbouring part: a
     // 6 degree point 5 mm from a plate. Cut with its corner rounded by the
     // kerf ("computer") it is clear.

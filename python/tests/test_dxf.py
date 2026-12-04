@@ -124,6 +124,22 @@ class ReadTest(unittest.TestCase):
         with self.assertRaisesRegex(DxfError, "3 ends meet at"):
             self.read(dxf(*gapped, line((0, 0), (-5, -5))), join_tolerance_mm=0.01)
 
+    def test_a_slit_or_an_outline_drawn_twice_is_refused_saying_what_to_change(self):
+        # #489. An open line (a slit) is not cut: the refusal says so and what to draw instead.
+        plate = [line((0, 0), (100, 0)), line((100, 0), (100, 60)), line((100, 60), (0, 60)), line((0, 60), (0, 0))]
+        with self.assertRaisesRegex(
+            DxfError,
+            r"ends at \((20|80), 30\).*Only closed outlines are cut: an open line, such as a slit.*closed slot",
+        ):
+            self.read(dxf(*plate, lwpolyline([(20, 30), (80, 30)], closed=False)), join_tolerance_mm=0.01)
+        # A hole drawn twice, exactly or 0.004 mm apart, is named as such (not only as crossing boundaries).
+        for offset in (0, 0.004):
+            with self.assertRaisesRegex(DxfError, r"CIRCLE \d+ on layer '0' and CIRCLE \d+ .* drawn twice"):
+                self.read(dxf(*plate, circle((50, 30), 5), circle((50 + offset, 30), 5)), join_tolerance_mm=0.01)
+        # Two different holes of one size are not a duplicate.
+        (part,) = self.read(dxf(*plate, circle((30, 30), 5), circle((70, 30), 5)), join_tolerance_mm=0.01)
+        self.assertEqual(len(part.components[0].holes), 2)
+
     def test_what_is_not_a_line_or_an_arc_is_refused_by_name(self):
         square = lwpolyline([(0, 0), (2, 0), (2, 1), (0, 1)])
         spline = (0, "SPLINE", 5, "2F", 8, "cut", 70, 8)

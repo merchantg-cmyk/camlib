@@ -67,7 +67,7 @@ def solid_bar(solid=None, **body):
     )
 
 
-def boring(tool, *, pilot=2.8, bore=3.25, depth=4, z_end=-3.5, clearance_mm=0.3):
+def boring(tool, *, pilot=2.8, bore=3.25, depth=4, z_end=-3.5, clearance_mm=0.3, retract_mm=0.1):
     return job(
         stock=camlib.TurnStockSpec(-20, 0, 10, bore_radius_mm=pilot),
         profile=((0, 0, 0), (9, 0, 0), (9, -15, 0)),
@@ -83,7 +83,7 @@ def boring(tool, *, pilot=2.8, bore=3.25, depth=4, z_end=-3.5, clearance_mm=0.3)
                 allowance_mm=0.05,
                 feed_mm_rev=0.03,
                 rpm=3000,
-                retract_mm=0.1,
+                retract_mm=retract_mm,
             ),
             camlib.TurnBoreFinish("bore_finish", "solid", z_end, feed_mm_rev=0.02, rpm=3000),
         ),
@@ -112,9 +112,17 @@ class SolidBoringBarTest(unittest.TestCase):
 
     def test_the_geometry_is_checked_whatever_the_premises_say(self):
         # Backing 2 mm off the wall of the Ø6.5 bore puts the far side of
-        # the Ø5 round into the opposite wall.
-        with self.assertRaisesRegex(Exception, "bore_finish: the insert would cut"):
-            boring(solid_bar(), clearance_mm=2).plan()
+        # the Ø5 round into the opposite wall. (The finish's exit used to
+        # back off by the setup's clearance and was refused here; it now
+        # backs off into the room the bar has and reports it, #493, so a
+        # roughing retract the job declares shows the check.)
+        plan = boring(solid_bar(), clearance_mm=2).plan()
+        back_off = plan.reports[-1]["exit_back_off"]
+        self.assertEqual(back_off["clearance_mm"], 2)
+        # Within the 1.5 mm the Ø5 bar has across the Ø6.5 bore.
+        self.assertTrue(0.1 < back_off["back_off_mm"] < 1.5, back_off)
+        with self.assertRaisesRegex(Exception, "bore_rough: the insert would cut"):
+            boring(solid_bar(), clearance_mm=2, retract_mm=2).plan()
 
     def test_a_move_beyond_the_maximum_bore_depth_is_refused(self):
         with self.assertRaisesRegex(Exception, "beyond its declared maximum bore depth of 6 mm"):

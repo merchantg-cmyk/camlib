@@ -325,10 +325,25 @@ work refuses the move, independent of optional verification settings.
 - **Export gate** (`camlib/export.py`): a program with unaccepted `violation`
   or `uncertain` results is refused (`ExportRefused`), and nothing is written.
   Callers accept a kind explicitly (`accept={"uncertain"}`). Exports also list
-  the checks that were not configured. The refusal names the first result: a
-  contact's kind and object, or a material result's target with its gouge
-  assessment (and residual, when material is left); its `findings` hold the
-  motion findings or the material report.
+  the checks that were not configured. The refusal names the first result (a
+  violation when there is one): a contact's kind and object, or a material
+  result's target with its gouge assessment (and residual, when material is
+  left); its `findings` hold the motion findings or the material report. A
+  refusal with a violation offers no acceptance: a violation is a definite
+  fault, changed in the job (#495). A definite gouge names its deepest cell
+  (the report's `deepest_gouge`: position and how far below the part, examined
+  over every cell whatever `max_findings` keeps) and the moves not proven within
+  the tolerance whose assembly reached that cell low enough to leave the stock
+  there (a part of the assembly out to radius r, h above the tip, with the tip
+  at or below the stock height less h): the only moves that can have cut it
+  that deep, as a proven move cuts no deeper than the tolerance (the proof's
+  `gouge_moves`; known only for a proof that saw every move since the raw
+  stock). An uncertain
+  gouge the proof leaves undecided names the gouge tolerance a tangent flat-end
+  pass needs (below). A move beyond the
+  machine's travel is named with its axis, position and limit, and that
+  refusal says to move the parts, the work offset or the start inside the
+  travel (#489).
 
 ## Posting
 
@@ -414,10 +429,18 @@ work refuses the move, independent of optional verification settings.
 - Coarse stock cells inflate "possible" bounds. Compare certain values, or use a
   finer `cell_size_mm`. A finer grid does not decide cells along vertical walls
   cut by the side of a cutter; the per-move proof does, but only when the
-  comparison tolerance exceeds the target mesh's `surface_error_mm` plus the
-  program's own resolution. At 3 decimals a tangent pass can sit up to
-  0.0007 mm into the wall, and a default CadQuery mesh carries about 0.0009 mm,
-  so the default 0.001 mm cannot prove tangent walls; 0.005 mm can. Stock and
+  gouge tolerance t exceeds e + k (e + d): the proof shrinks the tool by
+  a = (t - e) / k (k = sqrt(2) for a flat end) and grows it by the target
+  mesh's `surface_error_mm` e, so a pass that touches a wall or floor d into
+  it is proven only while e + d < a. At 3 decimals a tangent pass can sit up
+  to d = 0.0007 mm into the wall, and a default CadQuery mesh carries about
+  e = 0.0009 mm, which needs t above 0.0031 mm: the default 0.001 mm cannot
+  prove tangent walls; 0.005 mm can. A finer target does not remove the
+  need: on the adversarial plate (#495) a target meshed at 0.0004 mm
+  (e 0.00007 mm) still left 20 of 291 moves unproven at 0.001 mm, as
+  rounding alone needs t above sqrt(2) d = 0.001 mm. The refusal names the
+  value for the target at hand; set `Options(gouge_tolerance_mm=...)` at or
+  above it and no deeper than the part may be cut. Stock and
   target approximations also add up: the stock sweep's
   `SweepOptions.chord_error_mm` (0.002 mm by default) and the target's
   `surface_error_mm` both widen "possible" bounds against the comparison

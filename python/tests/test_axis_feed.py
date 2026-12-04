@@ -214,14 +214,20 @@ class AxisFeedTest(unittest.TestCase):
             engine.begin(p)
             if lowering is None:
                 engine.consume(p.events[:3])
-                with self.assertRaisesRegex(ValueError, 'source motion.*axis X'):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r'\w+: a .*\(move \d+\) feeds X at .* mm/min, faster than the machine.s X axis allows .*: lower .* below [\d.]+ mm/min',
+                ):
                     engine.consume((event,))
                 good = engine.consume((replace(event, feed_mm_min=800),))
             else:
                 for e in p.events[:3]:
                     engine.start(e)
                     engine.drain()
-                with self.assertRaisesRegex(ValueError, 'source motion.*axis X'):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r'\w+: a .*\(move \d+\) feeds X at .* mm/min, faster than the machine.s X axis allows .*: lower .* below [\d.]+ mm/min',
+                ):
                     engine.start(event)
                 self.assertFalse(engine.pending)
                 engine.start(replace(event, feed_mm_min=800))
@@ -271,7 +277,10 @@ class AxisFeedTest(unittest.TestCase):
             engine = PostEngine(m, Faster, decoder=decoder)
             engine.begin(p)
             engine.consume(p.events[:3])
-            with self.assertRaisesRegex(ValueError, 'decoded motion.*axis X'):
+            with self.assertRaisesRegex(
+                ValueError,
+                r'\w+: as the post wrote it, .* feeds X at .* mm/min, faster than the machine.s X axis allows',
+            ):
                 engine.consume((event,))
             self.assertEqual(engine.position_mm, p.initial_position_mm)
             self.assertEqual(engine.post.calls, 0)
@@ -288,7 +297,9 @@ class AxisFeedTest(unittest.TestCase):
         boundary = PostEngine(replace(m, max_axis_feed_mm_min=(600, 1000, 1000)))
         boundary.begin(p)
         boundary.consume(p.events[:3])
-        with self.assertRaisesRegex(ValueError, 'source motion.*Boundary'):
+        with self.assertRaisesRegex(
+            ValueError, r'\w+: a .* feeds X at [\d.]+ mm/min, on the limit of the machine.s X axis \(600 mm/min'
+        ):
             boundary.consume((event,))
 
     def test_decoded_coordinate_rounding_changes_axis_peak_and_is_rejected(self):
@@ -323,7 +334,10 @@ class AxisFeedTest(unittest.TestCase):
             engine = PostEngine(machine, decoder=decoder)
             engine.begin(p)
             engine.consume(p.events[:3])
-            with self.assertRaisesRegex(ValueError, 'decoded motion.*axis X'):
+            with self.assertRaisesRegex(
+                ValueError,
+                r'\w+: as the post wrote it, .* feeds X at .* mm/min, faster than the machine.s X axis allows',
+            ):
                 engine.consume((event,))
             self.assertEqual(engine.position_mm, p.initial_position_mm)
             good = engine.consume((replace(event, feed_mm_min=599),))
@@ -365,7 +379,10 @@ class AxisFeedTest(unittest.TestCase):
                 (1, 1) if traverse is None else (0, 0),
             )
             self.assertEqual(scope['source_feed_curves_checked'], 0 if traverse is None else 1)
-        with self.assertRaisesRegex(ValueError, 'source motion.*axis X'):
+        with self.assertRaisesRegex(
+            ValueError,
+            r'\w+: a .*\(move \d+\) feeds X at .* mm/min, faster than the machine.s X axis allows .*: lower .* below [\d.]+ mm/min',
+        ):
             list(post_program(p, replace(m, traverse_feed_mm_min=800)))
 
     def test_stream_scope_is_bound_and_retained_stock_removal_can_be_replayed(self):

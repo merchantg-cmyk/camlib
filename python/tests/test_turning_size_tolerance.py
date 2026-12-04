@@ -8,8 +8,8 @@ reach farther: the checks use the largest insert the tolerance allows.
 - The class values come from the code (ISO 1832:2017 tables 3 to 5); a code
   the standard gives no value for is refused, naming what to declare.
 - The cut does not change with the tolerance: the same moves, the same stock.
-- A boring insert passing a bore its nominal body just fits is refused at
-  the bore's far wall when its tolerance lets it reach it.
+- A boring insert is checked at the bore's far wall at its largest: it has
+  less room to back off the wall into than the nominal one.
 """
 
 import unittest
@@ -146,35 +146,37 @@ class PlanTest(unittest.TestCase):
 
     def test_the_largest_insert_is_checked_at_the_bores_far_wall(self):
         # The insert reaches about 6.9 mm from its nose across the bore, and
-        # the pass ends by pulling the nose off the wall: in a bore of about
-        # 9 mm the insert's far corner then nears the far wall. Over a
-        # range of bores the insert measured to be exactly nominal fits and
-        # the class M insert, which may be larger, is refused.
-        fits = {"exact": [], "class": []}
-        refusals = []
+        # the pass ends by pulling the nose off the wall toward the axis: in
+        # a bore of about 9 mm the insert's far corner then nears the far
+        # wall. The exit backs off by the clearance where it fits, else to
+        # the middle of the room the move checks admit, and reports that
+        # room (#493; before, it backed off by the clearance only and the
+        # class insert was refused in bores the exact one fitted). The room
+        # is measured with the largest insert the tolerance allows: the
+        # class M insert, which may be larger, has less of it in every bore.
+        rooms = {"exact": {}, "class": {}}
         for step in range(30):
             radius = 4.2 + 0.02 * step
             for name, tolerance in (("exact", (0, 0)), ("class", None)):
-                try:
-                    bore(radius, bar(tolerance)).plan()
-                    fits[name].append(step)
-                except Exception as error:  # noqa: BLE001
-                    if name == "class" and step in fits["exact"]:
-                        refusals.append(str(error))
-        self.assertTrue(fits["exact"] and fits["class"], fits)
-        # Each fits every bore larger than its smallest.
-        for steps in fits.values():
-            self.assertEqual(steps, list(range(steps[0], 30)), fits)
-        # The class insert needs a larger bore: its far side may stand up
-        # to 2 x 0.08 sin 40 + 0.05 = 0.15 mm, its far corner 2 x 0.08 +
-        # 0.05 mm, farther from its nose (the union of the readings of m),
-        # and the wall it nears is as much farther from the nose as the
-        # bore's diameter grows.
-        steps = fits["class"][0] - fits["exact"][0]
-        self.assertTrue(2 <= steps <= 6, fits)
-        self.assertTrue(refusals)
-        for message in refusals:
-            self.assertRegex(message, "at its nominal size the insert clears.*inscribed circle ±0.05 mm")
+                exit = bore(radius, bar(tolerance)).plan().reports[-1].get("exit_back_off")
+                if exit is not None:
+                    self.assertEqual(exit["back_off_mm"], exit["room_mm"] / 2, exit)
+                    self.assertLess(exit["room_mm"], 2 * exit["clearance_mm"], exit)
+                    rooms[name][step] = exit["room_mm"]
+        # Both back off less than the clearance in the smaller bores, and
+        # the full clearance fits the larger ones.
+        self.assertTrue(rooms["exact"] and rooms["class"], rooms)
+        for steps in rooms.values():
+            self.assertEqual(sorted(steps), list(range(min(steps), max(steps) + 1)), rooms)
+            self.assertEqual(min(steps), 0, rooms)
+        # The class insert needs the room longer: its far side may stand up
+        # to 2 x 0.08 sin 40 + 0.05 = 0.15 mm, its far corner 2 x 0.08 + 0.05
+        # = 0.21 mm, farther from its nose (the union of the readings of m),
+        # and so has that much less room in each bore.
+        self.assertGreater(max(rooms["class"]), max(rooms["exact"]), rooms)
+        for step, exact in rooms["exact"].items():
+            less = exact - rooms["class"][step]
+            self.assertTrue(0.15 - 1e-3 <= less <= 0.21 + 1e-3, (step, less))
 
 
 if __name__ == "__main__":

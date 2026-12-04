@@ -717,3 +717,153 @@ fn setup_tolerance_bounds_arc_words_and_chord_lowering() {
         "{err}"
     );
 }
+
+#[test]
+fn a_dwell_under_a_beam_fired_by_m4_is_refused_written_and_read() {
+    // #488. A beam fired with M4 (beam_effect "spindle_ccw") is GRBL's
+    // dynamic laser power: "When not in motion, M4 dynamic mode turns off
+    // the laser" (Grbl v1.1 Laser Mode). A pierce delay written as a G4
+    // after it dwells with the beam off. The default post refuses to write
+    // one and the decoder refuses to read one; under M3 the beam stays on
+    // and the same blocks are read as before.
+    use camlib::gcode::post::{DefaultPost, Hook};
+    use camlib::motion::Event;
+    let laser = |effect: &str| {
+        let mut machine = fixture()["machine"].clone();
+        machine["dialect"]["beam_s_max"] = 1000.into();
+        machine["dialect"]["beam_effect"] = effect.into();
+        Machine::from_json(machine).unwrap()
+    };
+    let read = |effect: &str, blocks: &[&str]| {
+        let machine = laser(effect);
+        let tool = machine.tools[0].clone();
+        let mut decoder =
+            Decoder::new(&machine, [0., 0., 8.], [tool.tool.clone()].into()).unwrap();
+        let mut prelude: Vec<String> = [
+            "G21", "G90", "G91.1", "G17", "G94", "G97", "G40", "G49", "G80", "G92.1", "G61.1",
+            "M5", "M9", "G54",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        prelude.extend([
+            format!("T{}", tool.number),
+            "M6".into(),
+            format!("G43 H{}", tool.length_register),
+        ]);
+        decoder.read(&prelude, None).unwrap();
+        let blocks: Vec<String> = blocks.iter().map(|s| s.to_string()).collect();
+        decoder.read(&blocks, None)
+    };
+    // Read: the beam's state during the dwell decides.
+    let error = read("spindle_ccw", &["M4 S1000", "G4 P0.2"]).unwrap_err();
+    assert!(
+        error.contains("dwell 0.2 s with the beam fired by M4")
+            && error.contains("off while the machine stands still")
+            && error.contains("pierce_delay_s=0"),
+        "{error}"
+    );
+    let events = read("spindle_cw", &["M3 S1000", "G4 P0.2"]).unwrap();
+    assert!(matches!(
+        events[..],
+        [
+            Event::Beam { power_percent },
+            Event::Dwell { seconds }
+        ] if power_percent == 100. && seconds == 0.2
+    ));
+    // With the beam off again a dwell is an ordinary one.
+    let events = read("spindle_ccw", &["M4 S1000", "M5", "G4 P0.2"]).unwrap();
+    assert!(matches!(events[..], [_, _, Event::Dwell { .. }]));
+
+    // Written: the same refusal, before any block.
+    let write = |effect: &str, events: &[Event]| {
+        let mut post = DefaultPost::new(laser(effect));
+        let mut lines = vec![];
+        for event in events {
+            lines.extend(post.call(Hook::Event(event), 8)?);
+        }
+        Ok::<_, String>(lines)
+    };
+    let on = Event::Beam { power_percent: 100. };
+    let off = Event::Beam { power_percent: 0. };
+    let dwell = Event::Dwell { seconds: 0.2 };
+    let error = write("spindle_ccw", &[on.clone(), dwell.clone()]).unwrap_err();
+    assert!(
+        error.contains("dwell 0.2 s with the beam fired by M4")
+            && error.contains("examples/grbl_post.py"),
+        "{error}"
+    );
+    assert_eq!(
+        write("spindle_cw", &[on.clone(), dwell.clone()]).unwrap(),
+        ["M3 S1000", "G4 P0.2"]
+    );
+    assert_eq!(
+        write("spindle_ccw", &[on, off, dwell]).unwrap(),
+        ["M4 S1000", "M5", "G4 P0.2"]
+    );
+}
+
+/// The lathe fixture with a 1/2-13 UNC pass (lead 1/13 inch) in inch
+/// output at 4 decimals, the lead word K at `lead_decimals` (#493).
+fn inch_thread(lead_decimals: Option<u32>) -> Value {
+    let mut input: Value = serde_json::from_str(LATHE_REGROUP).unwrap();
+    let machine = &mut input["machine"];
+    machine["dialect"]["commands"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"effect": "thread_synchronized", "code": "G33"}));
+    machine["output_units"] = "inch".into();
+    if let Some(places) = lead_decimals {
+        machine["thread_lead_decimals"] = places.into();
+    }
+    let lead = 25.4 / 13.;
+    let events = input["program"]["events"].as_array_mut().unwrap();
+    let motion = |id: u64, start: [f64; 3], end: [f64; 3], feed: Option<f64>, kind: &str| {
+        serde_json::json!({"kind": "motion", "motion": {"id": id, "operation": "thread", "tool": "t2",
+            "curve": {"kind": "line", "start": start, "end": end}, "feed_mm_min": feed, "kind": kind}})
+    };
+    let last = events.pop().unwrap();
+    events.truncate(events.len() - 2);
+    events.extend([
+        motion(5, [20., 0., 5.], [20., 0., 3.], None, "rapid"),
+        motion(6, [20., 0., 3.], [20., 0., -10.], Some(lead * 600.), "thread"),
+        motion(7, [20., 0., -10.], [25., 0., -10.], None, "rapid"),
+        motion(8, [25., 0., -10.], [25., 0., 5.], None, "rapid"),
+        motion(9, [25., 0., 5.], [20., 0., 5.], None, "rapid"),
+        last,
+    ]);
+    input
+}
+
+#[test]
+fn a_thread_lead_is_written_to_the_decimals_the_control_reads_it_to() {
+    // FANUC lathes at IS-B read the G32 lead to 6 inch decimals, their axis
+    // words to 4 (B-64604EN-1/01, Table 3.2 (a)): 1/13 inch is K0.076923,
+    // within 0.000002 mm of the lead asked.
+    let report = camlib::gcode::post_program(
+        &inch_thread(Some(6)).to_string(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let report: Value = serde_json::from_str(&report).unwrap();
+    let program = report["program"].as_str().unwrap();
+    let line = program.lines().find(|l| l.starts_with("G33")).unwrap();
+    assert_eq!(line, "G33 X1.5748 Z-0.3937 K0.076923", "{program}");
+    // At the axis words' 4 decimals the word is K0.0769, a lead 0.03 % short:
+    // refused, naming the declaration that writes the real one.
+    let error =
+        camlib::gcode::post_program(&inch_thread(None).to_string(), &AtomicBool::new(false))
+            .unwrap_err();
+    assert!(
+        error.contains("is written K0.0769")
+            && error.contains("a thread of another lead")
+            && error.contains("Machine.thread_lead_decimals"),
+        "{error}"
+    );
+    // Fewer than the axis words' decimals, or more than nine: not a
+    // control's lead word.
+    for places in [3, 10] {
+        let error = Machine::from_json(inch_thread(Some(places))["machine"].clone()).unwrap_err();
+        assert!(error.contains("thread_lead_decimals"), "{places}: {error}");
+    }
+}

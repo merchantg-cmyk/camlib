@@ -16,6 +16,7 @@ stock is compared with the CAD solid (SurfaceTarget with inner patches).
 """
 
 import math
+import re
 import unittest
 
 from camlib.export import material_status
@@ -80,7 +81,7 @@ def cut(tool):
     )
 
 
-def run(cell, *, solid=None, face_z=20, outline=None, tolerance=None, export=False):
+def run(cell, *, solid=None, face_z=20, outline=None, tolerance=None, gouge_tolerance=None, export=False, inspect=None):
     from camlib.cadquery import export_floor_region, export_inner_patches, export_surface_mesh
     from camlib.material import SurfaceTarget
 
@@ -156,7 +157,13 @@ def run(cell, *, solid=None, face_z=20, outline=None, tolerance=None, export=Fal
         verification=StreamChecks(
             material=(
                 MaterialCheck(
-                    target, options=None if tolerance is None else Options(comparison_tolerance_mm=tolerance)
+                    target,
+                    options=None
+                    if tolerance is None and gouge_tolerance is None
+                    else Options(
+                        comparison_tolerance_mm=Options.comparison_tolerance_mm if tolerance is None else tolerance,
+                        gouge_tolerance_mm=gouge_tolerance,
+                    ),
                 ),
             )
         ),
@@ -207,8 +214,11 @@ def run(cell, *, solid=None, face_z=20, outline=None, tolerance=None, export=Fal
                 try:
                     posted.export(Path(directory) / "plate.nc", accept={"unchecked_machine"})
                     material["exported"] = True
-                except ExportRefused:
+                except ExportRefused as error:
                     material["exported"] = False
+                    material["refusal"] = str(error)
+        if inspect is not None:
+            inspect(posted, material)
         player = Player(posted)
         player.seek(Cursor(status["available"]))
         report = Verifier(target, Options(max_findings=4096)).check(player.state)
@@ -283,6 +293,92 @@ class PrismaticMaterialTest(unittest.TestCase):
         from camlib.export import describe
 
         self.assertIn("per-move proof", describe({"findings": [{**report, **material, "complete": True}]}))
+
+    def test_a_definite_gouge_refusal_names_where_how_deep_and_which_moves(self):
+        # #495: the outer profile follows an outline 2 mm inside the part's,
+        # so the contour cuts a 2 mm band out of the walls through the whole
+        # 20 mm height. The refusal says where, how deep and which moves ran
+        # there, and offers neither an acceptance nor a tolerance.
+        inner = cq.Workplane("XY").box(96, 56, 1, centered=False).translate((2, 2, 0)).val()
+        bottom = next(f for f in inner.Faces() if f.normalAt().z < -0.999)
+        named = {}
+
+        def motions(posted, material):
+            found = re.search(r"reach that deep there: ([0-9, ]+?)(?: and \d+ more)?;", material["refusal"])
+            player = Player(posted)
+            for move in [int(m) for m in found.group(1).split(", ")] if found else []:
+                player.seek(Cursor(move))
+                named[move] = player.motion
+
+        material, _ = run(0.5, outline=bottom, export=True, inspect=motions)
+        self.assertGreater(material["gouge"]["definite_cells"], 0)
+        self.assertFalse(material["exported"])
+        refusal = material["refusal"]
+        self.assertIn("definite_excess", refusal)
+        self.assertNotIn("accept=", refusal)
+        self.assertNotIn("gouge_tolerance_mm", refusal)
+        self.assertNotIn("comparison_tolerance_mm", refusal)
+        self.assertIn("change the tool, its offset or allowance, or the operation", refusal)
+        depth = re.search(
+            r"cuts the part ([0-9.]+) to ([0-9.]+) mm below its surface at X(-?[0-9.]+) Y(-?[0-9.]+)", refusal
+        )
+        self.assertIsNotNone(depth, refusal)
+        low, high, x, y = map(float, depth.groups())
+        # Independently: the point is in the 2 mm band the contour removed,
+        # where the stock went from the faced top (Z20) to the floor (Z0).
+        self.assertTrue(0 <= x <= 100 and 0 <= y <= 60, (x, y))
+        self.assertLessEqual(min(x, 100 - x, y, 60 - y), 2.25, (x, y))
+        self.assertTrue(19.9 < low <= high <= 20.01, (low, high))
+        # The moves named are the outline's, and one of them ran the 10 mm
+        # cutter over that point (its tool centre within 5 mm plus half a cell).
+        self.assertTrue(named, refusal)
+        self.assertTrue(all(m["operation"] == "outline" for m in named.values()), named)
+        # Each went down to the stock left there (the faced top less the depth).
+        for m in named.values():
+            self.assertLessEqual(min(m["curve"]["start"][2], m["curve"]["end"][2]), 20 - low + 0.01, m)
+
+        def distance(motion):
+            # The move's XY path (lines, and arcs or helices in the XY plane).
+            curve = motion["curve"]
+            (x0, y0), (x1, y1) = curve["start"][:2], curve["end"][:2]
+            if curve["kind"] != "line":
+                self.assertEqual(curve["plane"], "xy", curve)
+                cx, cy = curve["center"][:2]
+                a0 = math.atan2(y0 - cy, x0 - cx)
+                r = math.hypot(x0 - cx, y0 - cy)
+                points = [
+                    (
+                        cx + r * math.cos(a0 + curve["sweep_rad"] * i / 64),
+                        cy + r * math.sin(a0 + curve["sweep_rad"] * i / 64),
+                    )
+                    for i in range(65)
+                ]
+            else:
+                points = [(x0 + (x1 - x0) * i / 64, y0 + (y1 - y0) * i / 64) for i in range(65)]
+            return min(math.hypot(px - x, py - y) for px, py in points)
+
+        self.assertLessEqual(min(distance(m) for m in named.values()), 5 + math.hypot(0.25, 0.25), named)
+
+    def test_tangent_walls_refusal_names_the_gouge_tolerance_that_decides_them(self):
+        # #495: at the default 0.001 mm the plate is refused as uncertain; the
+        # refusal names the setting that decides it and the value it needs
+        # (3-decimal rounding and the target's surface error). Set to that
+        # value, every move is proven and the program exports.
+        material, _ = run(0.5, export=True)
+        refusal = material["refusal"]
+        self.assertIn("unaccepted uncertain", refusal)
+        self.assertNotIn("a larger comparison_tolerance_mm", refusal)
+        needed = re.search(r"([0-9.]+) mm at 3 decimals", refusal)
+        self.assertIsNotNone(needed, refusal)
+        self.assertIn("MaterialCheck(options=Options(gouge_tolerance_mm=...))", refusal)
+        tolerance = float(needed.group(1)) + 0.0001
+        self.assertLess(tolerance, 0.005)
+        decided, _ = run(0.5, gouge_tolerance=tolerance, export=True)
+        proof = decided["sweep_proof"]
+        self.assertEqual((proof["unproven_moves"], proof["tolerance_mm"]), (0, tolerance))
+        self.assertEqual(decided["gouge"]["definite_cells"], 0)
+        self.assertEqual(proof["decided_cells"], decided["gouge"]["possible_only_cells"])
+        self.assertTrue(decided["exported"])
 
     def test_a_profile_cut_into_the_walls_is_never_proven(self):
         inner = cq.Workplane("XY").box(99.8, 59.8, 1, centered=False).translate((0.1, 0.1, 0)).val()

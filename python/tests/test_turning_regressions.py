@@ -13,6 +13,7 @@ import importlib.util
 import math
 import unittest
 import warnings
+from dataclasses import replace
 from pathlib import Path
 
 import camlib
@@ -281,6 +282,62 @@ class ThreadPostingTest(unittest.TestCase):
                 status = posted.status()
                 self.assertTrue(status["finished"])
                 self.assertIsNone(status["error"])
+
+    def test_an_inch_lead_is_written_to_the_decimals_fanuc_reads_it_to(self):
+        # #493: a 1/2-13 UNC lead (1/13 inch) on an inch FANUC lathe. At
+        # IS-B the control reads the G32 lead to 6 inch decimals, its axis
+        # words to 4 (B-64604EN-1/01, Table 3.2 (a)): F0.076923, not F0.0769
+        # (a lead 0.03 % short, refused before).
+        lead = 25.4 / 13
+        setup = self.job.setups[0]
+        # ASME B1.1: the UN external thread's depth is 0.61343 P.
+        thread = camlib.TurnThread("thread", "thread60", 0, -20, 6.35, lead, round(0.61343 * lead, 4), rpm=600)
+        job = camlib.Job(
+            "unc",
+            "1",
+            (
+                replace(
+                    setup,
+                    stock=camlib.TurnStockSpec(z_min_mm=-60, z_max_mm=0, outer_radius_mm=6.35),
+                    tools=setup.tools[1:],
+                    operations=(thread,),
+                    turning=replace(
+                        setup.turning, profile=((0, 0, 0), (6.35, 0, 0), (6.35, -43, 0)), tolerance_mm=0.00254
+                    ),
+                ),
+            ),
+        )
+        header = job.compile().setups[0].program_header()
+        # The thread tool is station 2 (T0202), as in the setup.
+        tools = tuple(
+            ToolSetting.for_tool(t, number=2, length_register=2, position_after_mm=header.initial_position_mm)
+            for t in header.tools
+        )
+        module = example("fanuc_lathe_post")
+        # The machine's tolerance no looser than the setup's: 4 inch
+        # decimals round a word by up to 0.00127 mm.
+        inch = dict(self.declared, output_units="inch", decimals=4, tolerance_mm=0.00254)
+        machine = module.define_machine("Lathe", tools, program_number=1001, **inch)
+        self.assertEqual(machine.thread_lead_decimals, 6)
+        # No crash model is declared for this machine: its machine check is
+        # accepted as unchecked, as the examples do.
+        unchecked = dict(post=module.FanucLathePost, decoder=module.FanucLatheDecoder, accept={"unchecked_machine"})
+        nc = job.post_nc("lathe", machine=machine, **unchecked)
+        leads = {w for line in nc.text.splitlines() if line.startswith("G32") for w in line.split() if w[0] == "F"}
+        self.assertEqual(leads, {"F0.076923"})
+        self.assertLess(abs(0.076923 * 25.4 - lead), 1e-5)
+        # Declared at the axis words' decimals the lead cannot be written:
+        # refused, never rounded to another thread.
+        four = module.define_machine("Lathe", tools, program_number=1001, thread_lead_decimals=4, **inch)
+        with self.assertRaisesRegex(
+            Exception, r"is written F0\.0769: .*a thread of another lead.*thread_lead_decimals"
+        ):
+            job.post_nc("lathe", machine=four, **unchecked)
+        # Millimetre output at 3 decimals: the lead to 4.
+        metric = module.define_machine("Lathe", tools, program_number=1001, **self.declared)
+        self.assertEqual(metric.thread_lead_decimals, 4)
+        with self.assertRaisesRegex(ValueError, "thread_lead_decimals"):
+            module.define_machine("Lathe", tools, program_number=1001, thread_lead_decimals=2, **self.declared)
 
     def test_thread_passes_count_as_cutting(self):
         with warnings.catch_warnings(record=True) as caught:

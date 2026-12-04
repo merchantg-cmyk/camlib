@@ -80,6 +80,14 @@ pub struct SweepProofReport {
     /// Why no move could be proven, when none could.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<String>,
+    /// The moves (stream cursors, in order) not proven within the tolerance
+    /// that could have brought the stock over the material report's deepest
+    /// definite gouge cell down to where it is (#495, `moves_reaching`):
+    /// the moves that can have cut it that deep. None when there is no
+    /// definite gouge, or the proof did not see every move since the raw
+    /// stock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gouge_moves: Option<Vec<u64>>,
 }
 
 struct ToolProof {
@@ -205,8 +213,22 @@ pub(crate) struct SweepProof {
     proven: u64,
     unproven: u64,
     tools: HashMap<String, Option<ToolProof>>,
-    /// Only newly marked cells need undo if stream publication fails.
-    pending: Option<(u64, u64, Vec<usize>)>,
+    /// Only newly marked cells (and footprints) need undo if stream
+    /// publication fails.
+    pending: Option<(u64, u64, Vec<usize>, usize)>,
+    /// The stream cursor of the motion being proven (`begin_motion`).
+    current: u64,
+    /// Each unproven motion's cursor, its path's XY bounds
+    /// (`[x0, x1, y0, y1]`), its lowest tool tip Z and its tool's reach
+    /// tiers (`tiers`), to name the moves at a gouge.
+    footprints: Vec<(u64, [f64; 4], f64, usize)>,
+    /// Per tool: `(radius, height)` pairs, the lowest height above the tip
+    /// of any part of the assembly that reaches out to that radius.
+    tiers: Vec<Vec<(f64, f64)>>,
+    tier_of: HashMap<String, usize>,
+    /// Whether `footprints` holds every unproven motion since the raw stock
+    /// (a resumed proof state does not carry them).
+    footprints_complete: bool,
     seen: Vec<u32>,
     stamp: u32,
 }
@@ -353,21 +375,29 @@ impl SweepProof {
             unproven: 0,
             tools: HashMap::new(),
             pending: None,
+            current: 0,
+            footprints: Vec::new(),
+            tiers: Vec::new(),
+            tier_of: HashMap::new(),
+            footprints_complete: history_complete,
             seen,
             stamp: 0,
         })
     }
 
-    pub(crate) fn begin_motion(&mut self) {
-        self.pending = Some((self.proven, self.unproven, vec![]));
+    /// `completed`: the stream cursor of the motion about to be proven.
+    pub(crate) fn begin_motion(&mut self, completed: u64) {
+        self.current = completed;
+        self.pending = Some((self.proven, self.unproven, vec![], self.footprints.len()));
     }
 
     pub(crate) fn finish_motion(&mut self, commit: bool) {
-        if let Some((proven, unproven, touched)) = self.pending.take()
+        if let Some((proven, unproven, touched, footprints)) = self.pending.take()
             && !commit
         {
             self.proven = proven;
             self.unproven = unproven;
+            self.footprints.truncate(footprints);
             for cell in touched {
                 self.touched[cell] = false;
             }
@@ -497,10 +527,42 @@ impl SweepProof {
             && bounds.max[1] + pad >= self.spec.min_mm[1]
             && bounds.min[1] - pad <= self.spec.max_mm[1]
         {
+            let id = &tool.definition().id;
+            let tier = match self.tier_of.get(id) {
+                Some(&tier) => tier,
+                None => {
+                    // An assembly part reaching out to radius r has its
+                    // lower surface at or above its section's z0 there; the
+                    // whole reach at the tip when the sections are unknown.
+                    let tiers = match enclosing_sections(tool) {
+                        Ok(sections) if !sections.is_empty() => sections
+                            .iter()
+                            .map(|s| {
+                                let low = sections
+                                    .iter()
+                                    .filter(|t| t.r1 >= s.r1)
+                                    .map(|t| t.z0)
+                                    .fold(f64::INFINITY, f64::min);
+                                (s.r1, low)
+                            })
+                            .collect(),
+                        _ => vec![(reach, 0.)],
+                    };
+                    self.tiers.push(tiers);
+                    self.tier_of.insert(id.clone(), self.tiers.len() - 1);
+                    self.tiers.len() - 1
+                }
+            };
+            self.footprints.push((
+                self.current,
+                [bounds.min[0], bounds.max[0], bounds.min[1], bounds.max[1]],
+                bounds.min[2],
+                tier,
+            ));
             for y in y0..=y1 {
                 for cell in y * self.nx + x0..=y * self.nx + x1 {
                     if !self.touched[cell] {
-                        if let Some((_, _, touched)) = &mut self.pending {
+                        if let Some((_, _, touched, _)) = &mut self.pending {
                             touched.push(cell);
                         }
                         self.touched[cell] = true;
@@ -843,6 +905,9 @@ impl SweepProof {
         self.proven = state.proven;
         self.unproven = state.unproven;
         self.touched = state.touched;
+        // The state keeps which cells were touched, not by which moves.
+        self.footprints.clear();
+        self.footprints_complete = false;
     }
 
     /// Forget every motion: the state of a stream with nothing restored.
@@ -854,6 +919,43 @@ impl SweepProof {
         self.proven = 0;
         self.unproven = 0;
         self.touched.fill(false);
+        self.footprints.clear();
+        self.footprints_complete = fresh;
+    }
+
+    /// The unproven moves that could have brought the stock over cell
+    /// `cell` down to `stock_top`, in order, when every unproven move since
+    /// the raw stock was recorded: some part of the assembly, out to radius
+    /// r from the axis with its lower surface h above the tip, reaches the
+    /// cell from the path's XY bounds, with the tip at or below
+    /// `stock_top - h`. The move that last lowered the cell's stock to (at
+    /// most) `stock_top` is among them unless it was proven (then it cut no
+    /// deeper than the tolerance).
+    pub(crate) fn moves_reaching(&self, cell: usize, stock_top: f64) -> Option<Vec<u64>> {
+        if !(self.history_complete && self.footprints_complete) || cell >= self.touched.len() {
+            return None;
+        }
+        let (x, y) = (cell % self.nx, cell / self.nx);
+        let lo = [
+            self.spec.min_mm[0] + x as f64 * self.step[0],
+            self.spec.min_mm[1] + y as f64 * self.step[1],
+        ];
+        let hi = [lo[0] + self.step[0], lo[1] + self.step[1]];
+        Some(
+            self.footprints
+                .iter()
+                .filter(|(_, [x0, x1, y0, y1], tip, tier)| {
+                    self.tiers[*tier].iter().any(|&(r, h)| {
+                        x0 - r <= hi[0]
+                            && lo[0] <= x1 + r
+                            && y0 - r <= hi[1]
+                            && lo[1] <= y1 + r
+                            && tip + h <= stock_top
+                    })
+                })
+                .map(|(m, ..)| *m)
+                .collect(),
+        )
     }
 
     pub(crate) fn report(&self, decided_cells: usize) -> SweepProofReport {
@@ -877,6 +979,7 @@ impl SweepProof {
                         .to_string()
                 })
             }),
+            gouge_moves: None,
         }
     }
 }
@@ -1159,7 +1262,7 @@ mod tests {
         ));
         let touched = proof.touched.clone();
         let counts = (proof.proven, proof.unproven);
-        proof.begin_motion();
+        proof.begin_motion(0);
         assert!(!proves(
             &mut proof,
             &flat,
@@ -1169,7 +1272,7 @@ mod tests {
         proof.finish_motion(false);
         assert_eq!(proof.touched, touched);
         assert_eq!((proof.proven, proof.unproven), counts);
-        proof.begin_motion();
+        proof.begin_motion(0);
         assert!(proves(
             &mut proof,
             &flat,
@@ -1177,7 +1280,7 @@ mod tests {
         ));
         proof.finish_motion(false);
         assert_eq!((proof.proven, proof.unproven), counts);
-        proof.begin_motion();
+        proof.begin_motion(0);
         assert!(!proves(
             &mut proof,
             &flat,
@@ -1186,6 +1289,55 @@ mod tests {
         proof.finish_motion(true);
         assert_ne!(proof.touched, touched);
         assert_eq!(proof.unproven, counts.1 + 1);
+    }
+
+    #[test]
+    fn moves_reaching_a_cell_are_the_committed_unproven_moves_over_it() {
+        // #495: a definite gouge's refusal names the unproven moves whose
+        // tool reached its cell. Stock grid: 0.5 mm cells from -15, 100 wide.
+        let cell = |x: f64, y: f64| ((y + 15.) / 0.5) as usize * 100 + ((x + 15.) / 0.5) as usize;
+        let flat = tool(CutterShape::Flat).prepare().unwrap();
+        let mut proof = proof(0.02, 0., true);
+        // Move 7 runs 2 mm into the box's x = 20 wall (unproven), move 8
+        // above the box (proven), move 9 into the wall again but is not
+        // committed, move 11 into the wall beside the first.
+        for (completed, curve, commit) in [
+            (7, line([22., 12., 4.], [22., 13., 4.]), true),
+            (8, line([5., 5., 11.], [6., 5., 11.]), true),
+            (9, line([22., 12., 4.], [22., 13., 4.]), false),
+            (11, line([22., 14., 4.], [22., 15., 4.]), true),
+        ] {
+            proof.begin_motion(completed);
+            proves(&mut proof, &flat, curve);
+            proof.finish_motion(commit);
+        }
+        assert_eq!(proof.unproven, 2);
+        // A cell the cutter of move 7 cut (x 20.5, y 12.5): the 6 mm cutters
+        // of both committed unproven moves reach it, their tips at Z4.
+        assert_eq!(
+            proof.moves_reaching(cell(20.5, 12.5), 4.),
+            Some(vec![7, 11])
+        );
+        // 19 mm and 19.5 mm off the paths only the holder (radius 20, from
+        // 30 mm above the tip, so down to Z34) reaches: stock at Z4 was not
+        // theirs, stock at Z40 may be.
+        assert_eq!(proof.moves_reaching(cell(20.5, -7.), 4.), Some(vec![]));
+        assert_eq!(proof.moves_reaching(cell(20.5, -7.), 40.), Some(vec![7]));
+        assert_eq!(proof.moves_reaching(cell(20.5, 34.5), 40.), Some(vec![11]));
+        // Their tips ran at Z4: stock left above Z4 is no cut of theirs
+        // (a move lowers stock only down to its tip, the assembly's lowest).
+        assert_eq!(proof.moves_reaching(cell(20.5, 12.5), 3.999), Some(vec![]));
+        // Far from both, nothing unproven reached it.
+        assert_eq!(proof.moves_reaching(cell(-14., -14.), 4.), Some(vec![]));
+        // A resumed state does not know which moves touched a cell.
+        let state = proof.decode_state(&proof.state()).unwrap();
+        proof.apply_state(state, true);
+        assert_eq!(proof.moves_reaching(cell(20.5, 12.5), 4.), None);
+        proof.reset(true);
+        assert_eq!(proof.moves_reaching(cell(20.5, 12.5), 4.), Some(vec![]));
+        // Without the history from raw stock, none either.
+        proof.reset(false);
+        assert_eq!(proof.moves_reaching(cell(20.5, 12.5), 4.), None);
     }
 
     #[test]

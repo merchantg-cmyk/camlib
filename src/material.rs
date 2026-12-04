@@ -323,6 +323,22 @@ pub struct Report {
     pub numerical_policy: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finishing: Option<FinishingReport>,
+    /// Where the program certainly cut deepest below the part (#495): the
+    /// definite gouge cell with the largest lower gouge height, examined in
+    /// full whatever `max_findings` keeps. None without a definite gouge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepest_gouge: Option<GougeCell>,
+}
+
+/// One definite gouge cell: its index and XY box on the stock grid, the
+/// stock's height bounds there and the bounds on how far the stock lies
+/// below the part (vertically).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GougeCell {
+    pub cell_index: u32,
+    pub xy_mm: [f64; 4],
+    pub actual_height_mm: [f64; 2],
+    pub gouge_height_mm: [f64; 2],
 }
 
 pub struct PreparedTarget {
@@ -497,7 +513,12 @@ impl PreparedTarget {
         cancel: &impl CancelSignal,
     ) -> Result<(Report, SweepProofReport), String> {
         let (report, decided) = check_material(self, heights, context, Some(proof), cancel)?;
-        Ok((report, proof.report(decided)))
+        let mut account = proof.report(decided);
+        account.gouge_moves = report
+            .deepest_gouge
+            .as_ref()
+            .and_then(|g| proof.moves_reaching(g.cell_index as usize, g.actual_height_mm[1]));
+        Ok((report, account))
     }
 }
 
@@ -688,6 +709,7 @@ fn check_material(
         .transpose()?;
     let (mut residual, mut gouge) = (Accumulator::default(), Accumulator::default());
     let mut decided = 0;
+    let mut deepest_gouge: Option<GougeCell> = None;
     let area = step[0] * step[1];
     let magnitude = spec
         .min_mm
@@ -814,6 +836,23 @@ fn check_material(
                 if gc == Assessment::PossibleExcess && proof.is_some_and(|p| p.decides(i)) {
                     decided += 1;
                 }
+                if gc == Assessment::DefiniteExcess
+                    && deepest_gouge
+                        .as_ref()
+                        .is_none_or(|d| g[0] > d.gouge_height_mm[0])
+                {
+                    deepest_gouge = Some(GougeCell {
+                        cell_index: i as u32,
+                        xy_mm: [
+                            spec.min_mm[0] + x as f64 * step[0],
+                            spec.min_mm[1] + y as f64 * step[1],
+                            spec.min_mm[0] + (x + 1) as f64 * step[0],
+                            spec.min_mm[1] + (y + 1) as f64 * step[1],
+                        ],
+                        actual_height_mm: actual,
+                        gouge_height_mm: g,
+                    });
+                }
                 stats.classified_cells += 1;
                 if class == FootprintClass::Mixed {
                     stats.mixed_cells += 1;
@@ -868,6 +907,7 @@ fn check_material(
         stats,
         numerical_policy: target.policy().into(),
         finishing,
+        deepest_gouge,
     };
     cancelled(cancel)?;
     Ok((report, decided))

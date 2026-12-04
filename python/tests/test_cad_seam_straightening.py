@@ -181,8 +181,8 @@ def _tapered_hole_bushing(lean):
 
     def ring(disk, inner):
         for flip in (False, True):
-            hole = BRepBuilderAPI_MakeWire(TopoDS.Edge_s(inner.Reversed() if flip else inner)).Wire()
-            f = BRepBuilderAPI_MakeFace(TopoDS.Face_s(disk.wrapped.Oriented(TopAbs_FORWARD)), hole).Face()
+            hole = BRepBuilderAPI_MakeWire(TopoDS.Edge(inner.Reversed() if flip else inner)).Wire()
+            f = BRepBuilderAPI_MakeFace(TopoDS.Face(disk.wrapped.Oriented(TopAbs_FORWARD)), hole).Face()
             if cq.Face(f).isValid() and cq.Face(f).Area() < disk.Area():
                 return f
         raise RuntimeError("no valid ring face")
@@ -235,18 +235,23 @@ def _helical_seam_cylinder():
 
 def _lean_torus_seams(lean):
     """Copy a torus and lean both its vertical (U) and horizontal (V) seams."""
-    copy = cq.Shape.cast(BRepBuilderAPI_Copy(cq.Solid.makeTorus(5, 1).wrapped, True, False).Shape())
+    return _lean_seams(cq.Solid.makeTorus(5, 1), lean)
+
+
+def _lean_seams(solid, lean):
+    """Copy `solid` and lean every seam's straight pcurves by `lean` in UV."""
+    copy = cq.Shape.cast(BRepBuilderAPI_Copy(solid.wrapped, True, False).Shape())
     builder = BRep_Builder()
     for face in copy.Faces():
-        face_fwd = TopoDS.Face_s(face.wrapped.Oriented(TopAbs_FORWARD))
+        face_fwd = TopoDS.Face(face.wrapped.Oriented(TopAbs_FORWARD))
         seen = []
         for edge in face.Edges():
             ew = edge.wrapped
             if not BRep_Tool.IsClosed_s(ew, face_fwd) or any(ew.IsSame(x) for x in seen):
                 continue
             seen.append(ew)
-            c1 = BRepAdaptor_Curve2d(TopoDS.Edge_s(ew.Oriented(TopAbs_FORWARD)), face_fwd)
-            c2 = BRepAdaptor_Curve2d(TopoDS.Edge_s(ew.Oriented(TopAbs_REVERSED)), face_fwd)
+            c1 = BRepAdaptor_Curve2d(TopoDS.Edge(ew.Oriented(TopAbs_FORWARD)), face_fwd)
+            c2 = BRepAdaptor_Curve2d(TopoDS.Edge(ew.Oriented(TopAbs_REVERSED)), face_fwd)
             f1 = c1.FirstParameter()
             l1 = c1.LastParameter()
             f2 = c2.FirstParameter()
@@ -331,7 +336,7 @@ class SeamStraighteningTest(unittest.TestCase):
                     cone = solid.Faces()[0].wrapped
                     seam = next(e.wrapped for e in solid.Faces()[0].Edges() if BRep_Tool.IsClosed_s(e.wrapped, cone))
                     curve = BRepAdaptor_Curve2d(
-                        TopoDS.Edge_s(seam.Oriented(TopAbs_FORWARD)), TopoDS.Face_s(cone.Oriented(TopAbs_FORWARD))
+                        TopoDS.Edge(seam.Oriented(TopAbs_FORWARD)), TopoDS.Face(cone.Oriented(TopAbs_FORWARD))
                     )
                     self.assertNotEqual(curve.Line().Direction().X(), 0.0)
         fine = _frustum(-1e-15)
@@ -347,7 +352,7 @@ class SeamStraighteningTest(unittest.TestCase):
     def test_moved_location_frustum(self):
         trsf = gp_Trsf()
         trsf.SetTranslation(gp_Vec(50.0, -30.0, 12.0))
-        moved = cq.Solid(TopoDS.Solid_s(_frustum(-1e-15).wrapped.Moved(TopLoc_Location(trsf))))
+        moved = cq.Solid(TopoDS.Solid(_frustum(-1e-15).wrapped.Moved(TopLoc_Location(trsf))))
         self.assertFalse(moved.Faces()[0].wrapped.Location().IsIdentity())
         self.assert_straightened_mesh(moved, 0.04, 1, 1e-7)
 
@@ -397,6 +402,70 @@ class SeamStraighteningTest(unittest.TestCase):
                     (clean.source["seams_straightened"], clean.source["seam_straighten_error_mm"]), (0, 0.0)
                 )
 
+    def test_round_faced_parts_mesh_and_their_seams_are_examined(self):
+        """#494: every part with a round face crashed on OCP 8 (TopoDS.Face_s is gone there).
+
+        Each round-faced solid must mesh watertight, and the seam pass must have
+        examined every face (found the seams of the closed ones); a leaned seam on
+        a drilled block must come back straight on the adapter's private copy.
+        """
+        block = cq.Workplane("XY").box(40, 30, 10, centered=False)
+        cases = (
+            ("plain block", block, False),
+            (
+                "rectangular pocket",
+                block.cut(cq.Workplane("XY").box(20, 10, 4, centered=False).translate((10, 10, 6))),
+                False,
+            ),
+            ("6.6 mm through hole", block.cut(cq.Workplane("XY").circle(3.3).extrude(10).translate((10, 10, 0))), True),
+            ("blind round pocket", block.cut(cq.Workplane("XY").circle(5).extrude(4).translate((20, 15, 6))), True),
+            ("round boss", block.union(cq.Workplane("XY").circle(5).extrude(5).translate((20, 15, 10))), True),
+            ("one filleted vertical edge", block.edges("|Z and >X and >Y").fillet(3), False),
+            ("sphere", cq.Workplane("XY").sphere(4), True),
+            ("cone", cq.Workplane("XY").add(cq.Solid.makeCone(4, 0, 5)), True),
+            ("torus", cq.Workplane("XY").add(cq.Solid.makeTorus(5, 1)), True),
+        )
+        real = cad._face_seam_corners
+        for label, workplane, has_seam in cases:
+            solid = workplane.val()
+            curved = any(f.geomType() != "PLANE" for f in solid.Faces())
+            examined = []
+
+            def spy(face, face_fwd):
+                found = real(face, face_fwd)
+                examined.append((face.geomType(), len(found)))
+                return found
+
+            with self.subTest(part=label), mock.patch.object(cad, "_face_seam_corners", spy):
+                mesh = export_surface_mesh(solid, max_error_mm=0.02)
+                self.assertEqual(unmatched_edges(mesh.triangles), [])
+                self.assertLessEqual(mesh.surface_error_mm, 0.02)
+                if curved:
+                    # The seam pass ran over every face of the solid ...
+                    self.assertEqual(len(examined), len(solid.Faces()), examined)
+                    self.assertEqual(mesh.source["seams_straightened"], 0)
+                # ... and found the seam of each closed round face.
+                self.assertEqual(any(n > 0 for _, n in examined), has_seam, examined)
+
+        drilled = cases[2][1].val()
+        leaned = _lean_seams(drilled, -1e-12)
+
+        def seam_lean(shape):
+            face = next(f for f in shape.Faces() if f.geomType() == "CYLINDER")
+            face_fwd = TopoDS.Face(face.wrapped.Oriented(TopAbs_FORWARD))
+            seam = next(e.wrapped for e in face.Edges() if BRep_Tool.IsClosed_s(e.wrapped, face_fwd))
+            return [
+                BRepAdaptor_Curve2d(TopoDS.Edge(seam.Oriented(ori)), face_fwd).Line().Direction().X()
+                for ori in (TopAbs_FORWARD, TopAbs_REVERSED)
+            ]
+
+        self.assertEqual(seam_lean(drilled), [0.0, 0.0])
+        self.assertTrue(all(x != 0.0 for x in seam_lean(leaned)))
+        straightened_copy, _, _, count, _ = _run_straighten(leaned)
+        self.assertEqual(count, 1)
+        self.assertEqual(seam_lean(straightened_copy), [0.0, 0.0])
+        self.assert_straightened_mesh(leaned, 0.04, 1, 1e-7)
+
     def test_pcurve_straighten_bounds_lines_and_splines(self):
         vline = Geom2dAdaptor_Curve(Geom2d_Line(gp_Pnt2d(3.0, -1.0), gp_Dir2d(-1e-4, 1.0)), 2.0, 7.0)
         hline = Geom2dAdaptor_Curve(Geom2d_Line(gp_Pnt2d(1.0, 2.5), gp_Dir2d(-1.0, 2e-4)), -3.0, 4.0)
@@ -436,8 +505,8 @@ class SeamStraighteningTest(unittest.TestCase):
                 work_copy, adaptors, seam_errors, count, _ = _run_straighten(solid)
                 self.assertGreater(count, 0)
                 for fi, (of, nf, ad) in enumerate(zip(orig_copy.Faces(), work_copy.Faces(), adaptors)):
-                    o_fwd = TopoDS.Face_s(of.wrapped.Oriented(TopAbs_FORWARD))
-                    n_fwd = TopoDS.Face_s(nf.wrapped.Oriented(TopAbs_FORWARD))
+                    o_fwd = TopoDS.Face(of.wrapped.Oriented(TopAbs_FORWARD))
+                    n_fwd = TopoDS.Face(nf.wrapped.Oriented(TopAbs_FORWARD))
                     o_seams = [e.wrapped for e in of.Edges() if BRep_Tool.IsClosed_s(e.wrapped, o_fwd)]
                     n_seams = [e.wrapped for e in nf.Edges() if BRep_Tool.IsClosed_s(e.wrapped, n_fwd)]
                     if not o_seams:
@@ -445,8 +514,8 @@ class SeamStraighteningTest(unittest.TestCase):
                     max_3d = 0.0
                     for oe, ne in zip(o_seams, n_seams):
                         for ori in (TopAbs_FORWARD, TopAbs_REVERSED):
-                            oc = BRepAdaptor_Curve2d(TopoDS.Edge_s(oe.Oriented(ori)), o_fwd)
-                            nc = BRepAdaptor_Curve2d(TopoDS.Edge_s(ne.Oriented(ori)), n_fwd)
+                            oc = BRepAdaptor_Curve2d(TopoDS.Edge(oe.Oriented(ori)), o_fwd)
+                            nc = BRepAdaptor_Curve2d(TopoDS.Edge(ne.Oriented(ori)), n_fwd)
                             f0 = oc.FirstParameter()
                             f1 = oc.LastParameter()
                             for i in range(101):
@@ -479,10 +548,10 @@ class SeamStraighteningTest(unittest.TestCase):
 
     def test_declined_leaning_seam_reported_on_mesher_refusal(self):
         solid = _frustum(-1e-15)
-        f0 = TopoDS.Face_s(solid.Faces()[0].wrapped.Oriented(TopAbs_FORWARD))
+        f0 = TopoDS.Face(solid.Faces()[0].wrapped.Oriented(TopAbs_FORWARD))
         seam = next(e.wrapped for e in solid.Faces()[0].Edges() if BRep_Tool.IsClosed_s(e.wrapped, f0))
-        c1 = BRepAdaptor_Curve2d(TopoDS.Edge_s(seam.Oriented(TopAbs_FORWARD)), f0)
-        c2 = BRepAdaptor_Curve2d(TopoDS.Edge_s(seam.Oriented(TopAbs_REVERSED)), f0)
+        c1 = BRepAdaptor_Curve2d(TopoDS.Edge(seam.Oriented(TopAbs_FORWARD)), f0)
+        c2 = BRepAdaptor_Curve2d(TopoDS.Edge(seam.Oriented(TopAbs_REVERSED)), f0)
         BRep_Builder().UpdateEdge(
             seam,
             Geom2d_OffsetCurve(Geom2d_Line(c1.Line()), 0.0),

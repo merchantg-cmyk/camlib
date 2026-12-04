@@ -267,10 +267,14 @@ def _chain(segments, tolerance):
         if len(found) != 1:
             where = f"({p[0]:.6g}, {p[1]:.6g})"
             if not found:
+                # An open line is not cut (#489): camlib cuts closed outlines only, so a slit drawn as a
+                # line would be dropped. Say so, and what to draw instead.
                 raise DxfError(
                     f"DXF: {segments[i].what} ends at {where} with nothing joined to it within join_tolerance_mm: "
-                    "the outline is open there. Close it in the drawing, or state a larger join_tolerance_mm if the "
-                    "gap is a drawing inaccuracy"
+                    "the outline is open there. Only closed outlines are cut: an open line, such as a slit drawn "
+                    "on its centre line, is not cut. Close it in the drawing (draw a slit as a closed slot, wider "
+                    "than the kerf and the leads need), leave it out with layers= if it is not to be cut, or state "
+                    "a larger join_tolerance_mm if the gap is a drawing inaccuracy"
                 )
             raise DxfError(
                 f"DXF: {len(found) + 1} ends meet at {where} ({segments[i].what} among them): an outline branches or is "
@@ -333,6 +337,45 @@ def _boundary(loop, counter_clockwise, scale):
     if (_area(_flatten(loop)) > 0) != counter_clockwise:
         loop = [s.reversed() for s in reversed(loop)]
     return Boundary(tuple((s.a[0] * scale, s.a[1] * scale, s.bulge) for s in loop))
+
+
+def _refuse_drawn_twice(loops, flat, tolerance):
+    """Refuse a closed outline drawn twice (two coincident CIRCLEs, a copied
+    polyline): every point of one within ``tolerance`` of the other's points
+    and the same extent. Two such loops cross or touch everywhere and would be
+    refused later only as boundaries that intersect (#489)."""
+
+    def box(points):
+        xs, ys = [p[0] for p in points], [p[1] for p in points]
+        return min(xs), min(ys), max(xs), max(ys)
+
+    def near(p, points):
+        """The distance from p to the closed polyline through points."""
+        best = math.inf
+        for a, b in zip(points, points[1:] + points[:1]):
+            d = (b[0] - a[0], b[1] - a[1])
+            n = d[0] * d[0] + d[1] * d[1]
+            t = 0.0 if n == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / n))
+            best = min(best, math.hypot(p[0] - a[0] - t * d[0], p[1] - a[1] - t * d[1]))
+        return best
+
+    cell = max(tolerance, 1e-9) * 4
+    seen = {}
+    for i, points in enumerate(flat):
+        b = box(points)
+        key = (math.floor(b[0] / cell), math.floor(b[1] / cell))
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for j in seen.get((key[0] + dx, key[1] + dy), ()):
+                    other = flat[j]
+                    if all(abs(u - v) <= tolerance for u, v in zip(b, box(other))) and all(
+                        near(p, other) <= tolerance for p in points
+                    ):
+                        raise DxfError(
+                            f"DXF: {loops[i][0].what} and {loops[j][0].what} are the same outline drawn twice "
+                            f"(within join_tolerance_mm). Remove the duplicate"
+                        )
+        seen.setdefault(key, []).append(i)
 
 
 def read_parts(source, *, unit_mm, join_tolerance_mm, layers=None, ignore=(), name=None):
@@ -405,6 +448,7 @@ def read_parts(source, *, unit_mm, join_tolerance_mm, layers=None, ignore=(), na
     for loop, points in zip(loops, flat):
         if abs(_area(points)) <= tolerance * tolerance:
             raise DxfError(f"DXF: the outline through {loop[0].what} encloses no area")
+    _refuse_drawn_twice(loops, flat, tolerance)
     # Depth by containment: outlines at even depth are parts, the loops
     # directly inside them (odd depth) their holes.
     order = sorted(range(len(loops)), key=lambda i: -abs(_area(flat[i])))

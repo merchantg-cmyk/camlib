@@ -1006,7 +1006,7 @@ impl Runtime {
     ) -> Result<Option<Vec<u8>>, String> {
         let tolerance = self.sweep_tolerance_mm;
         for proof in self.proofs.iter_mut().flatten() {
-            proof.begin_motion();
+            proof.begin_motion(completed);
         }
         for proof in self.proofs.iter_mut().flatten() {
             proof.motion(tool, motion, tolerance, cancel)?;

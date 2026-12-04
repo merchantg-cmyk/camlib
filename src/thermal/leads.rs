@@ -32,6 +32,7 @@
 //!   the corner's arc is not cut: the two straight kerfs cross beyond it (see
 //!   `corner`).
 use super::{Lead, add};
+use crate::nesting::check::{Edge, point_segment, segment_arc, segment_segment};
 use crate::pocket::Stroke;
 use std::f64::consts::FRAC_PI_2;
 
@@ -273,6 +274,264 @@ pub(crate) fn lead_out(end: P2, t: P2, n: P2, l: &Lead) -> Out {
         q: add(b, dir, l.length_mm),
         dir,
     }
+}
+
+/// The same loop's lead-in, as a dogleg lead-out is measured against it
+/// (#486).
+pub(crate) struct OwnLeadIn {
+    /// The pierce point, where the loop is pierced (not an edge start or a
+    /// chain link, which fire nothing there).
+    pub pierce: Option<P2>,
+    /// The straight part: from its far end to where the arc begins.
+    pub line: Option<(P2, P2)>,
+    /// The arc onto the loop: from, to, centre, counter-clockwise.
+    pub arc: Option<(P2, P2, P2, bool)>,
+}
+
+/// How a dogleg lead-out fails to end in uncut skeleton (#486).
+#[derive(Debug, PartialEq)]
+pub(crate) enum DoglegFault {
+    /// Inside the lead-in's kerf from `from` to `to` (`inside_mm` along
+    /// it) without crossing its centre line once: it runs along the open
+    /// kerf (`crossings` 0) or weaves across it (2 or more).
+    Along {
+        from: P2,
+        to: P2,
+        inside_mm: f64,
+        crossings: usize,
+    },
+    /// It crosses the lead-in's straight part at `angle_deg`, but stays
+    /// inside its kerf longer than that crossing takes (`kerf / sin`).
+    Long {
+        at: P2,
+        inside_mm: f64,
+        allowed_mm: f64,
+        angle_deg: f64,
+    },
+    /// Its last kerf width lies inside the lead-in's kerf (`what`:
+    /// "lead-in") or the pierce crater ("pierce point").
+    End {
+        what: &'static str,
+        distance_mm: f64,
+        needed_mm: f64,
+    },
+}
+
+/// The parameters `s` (along the line `e + s d`, `d` a unit vector) where
+/// the line is inside the open disc about `c` of radius `r`.
+fn in_disc(e: P2, d: P2, c: P2, r: f64) -> Option<(f64, f64)> {
+    let w = [e[0] - c[0], e[1] - c[1]];
+    let b = w[0] * d[0] + w[1] * d[1];
+    let disc = b * b - (w[0] * w[0] + w[1] * w[1] - r * r);
+    (r > 0. && disc > 0.).then(|| (-b - disc.sqrt(), -b + disc.sqrt()))
+}
+
+/// Where `p + q s` lies within (`lo`, `hi`).
+fn in_range(p: f64, q: f64, lo: f64, hi: f64) -> Option<(f64, f64)> {
+    if q.abs() < 1e-15 {
+        return (lo < p && p < hi).then_some((f64::NEG_INFINITY, f64::INFINITY));
+    }
+    let (a, b) = ((lo - p) / q, (hi - p) / q);
+    Some((a.min(b), a.max(b)))
+}
+
+fn meet(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    let ((a0, a1), (b0, b1)) = (a?, b?);
+    let (lo, hi) = (a0.max(b0), a1.min(b1));
+    (lo < hi).then_some((lo, hi))
+}
+
+/// Whether a dogleg lead-out (`Lead.line` above 90 degrees), leaving the
+/// loop at `end` and running to `out.q`, ends in uncut skeleton or runs
+/// back over the same loop's lead-in (#486).
+///
+/// Hypertherm, *Thick metal cutting techniques*, white paper 807850 r2:
+/// p. 3, "Just as the arc breaks through to kerf, change the cut direction
+/// by approximately 120 degrees into the skeleton ... the molten metal flow
+/// from cutting into the skeleton melts the tab"; p. 4, the turn "toward
+/// the skeleton ... allows the arc to transfer to the skeleton material";
+/// p. 6, the segment after the turn is cut fast "to minimize the time it
+/// takes for the arc to reattach to the opposite side of the kerf": the
+/// dogleg may cross the lead-in's kerf, and must end in skeleton. So:
+///
+/// - From where its kerf has left the loop's (`kerf / sin(angle)` along it:
+///   its centre line a kerf from the loop's tangent), each stretch of its
+///   centre line inside the lead-in's kerf (within half a kerf of the
+///   lead-in's centre line) must cross that centre line exactly once, and
+///   where it crosses the straight part be no longer than the crossing
+///   takes at that angle, `kerf / sin(theta)`. Running along the kerf, or
+///   in and out of it, is refused.
+/// - Its last kerf width must lie outside the lead-in's kerf and outside
+///   the pierce crater (`crater`: half a kerf and the pierce clearance from
+///   the pierce point).
+///
+/// Distances are exact on the lines and arcs; `tolerance` is the
+/// operation's.
+pub(crate) fn dogleg_fault(
+    end: P2,
+    out: &Out,
+    l: &Lead,
+    kerf: f64,
+    crater: f64,
+    lead_in: &OwnLeadIn,
+    tolerance: f64,
+) -> Option<DoglegFault> {
+    let angle = l.angle_deg.filter(|_| l.is_dogleg())?;
+    let (d, length) = (out.dir, l.length_mm);
+    let skip = kerf / turn(angle).1;
+    if skip >= length {
+        return None;
+    }
+    let r = kerf / 2.;
+    let at = |s: f64| add(end, d, s);
+    let cross2 = |a: P2, b: P2| a[0] * b[1] - a[1] * b[0];
+    let sub2 = |a: P2, b: P2| [a[0] - b[0], a[1] - b[1]];
+    // Where the lead-out's line is inside the lead-in's kerf, piece by
+    // piece, and where it crosses the lead-in's centre line (with the
+    // lead-in's direction there, and whether that is its straight part).
+    let mut inside: Vec<(f64, f64)> = vec![];
+    let mut crossings: Vec<(f64, P2, bool)> = vec![];
+    if let Some((a, b)) = lead_in.line {
+        let ab = sub2(b, a);
+        let span = ab[0].hypot(ab[1]);
+        if span > 0. {
+            let u = [ab[0] / span, ab[1] / span];
+            let w = sub2(end, a);
+            let along = in_range(
+                w[0] * u[0] + w[1] * u[1],
+                d[0] * u[0] + d[1] * u[1],
+                0.,
+                span,
+            );
+            let side = in_range(cross2(u, w), cross2(u, d), -r, r);
+            inside.extend(meet(along, side));
+            inside.extend(in_disc(end, d, a, r));
+            inside.extend(in_disc(end, d, b, r));
+            let denominator = cross2(d, ab);
+            if denominator.abs() > 1e-12 * span {
+                let s = cross2(w, ab) / -denominator;
+                let t = cross2(w, d) / -denominator;
+                if (0. ..=1.).contains(&t) {
+                    crossings.push((s, u, true));
+                }
+            }
+        }
+    }
+    if let Some((a, b, c, ccw)) = lead_in.arc {
+        let radius = (a[0] - c[0]).hypot(a[1] - c[1]);
+        let sign = if ccw { 1. } else { -1. };
+        let (ca, cb, w) = (sub2(a, c), sub2(b, c), sub2(end, c));
+        // The arc's sector (at most a half turn): from `a` round to `b`.
+        let sector = meet(
+            in_range(
+                sign * cross2(ca, w),
+                sign * cross2(ca, d),
+                0.,
+                f64::INFINITY,
+            ),
+            in_range(
+                -sign * cross2(cb, w),
+                -sign * cross2(cb, d),
+                0.,
+                f64::INFINITY,
+            ),
+        );
+        if let Some((o0, o1)) = in_disc(end, d, c, radius + r) {
+            let ring: Vec<(f64, f64)> = match in_disc(end, d, c, radius - r) {
+                Some((i0, i1)) => vec![(o0, i0), (i1, o1)],
+                None => vec![(o0, o1)],
+            };
+            for piece in ring {
+                inside.extend(meet(Some(piece), sector));
+            }
+        }
+        inside.extend(in_disc(end, d, a, r));
+        inside.extend(in_disc(end, d, b, r));
+        // Where the line meets the arc's circle, on the arc, not touching.
+        let along = w[0] * d[0] + w[1] * d[1];
+        let disc = along * along - (w[0] * w[0] + w[1] * w[1] - radius * radius);
+        if disc > 1e-12 * radius * radius {
+            for s in [-along - disc.sqrt(), -along + disc.sqrt()] {
+                let q = sub2(at(s), c);
+                if sign * cross2(ca, q) >= 0. && sign * cross2(q, cb) >= 0. {
+                    let n = q[0].hypot(q[1]);
+                    crossings.push((s, [-sign * q[1] / n, sign * q[0] / n], false));
+                }
+            }
+        }
+    }
+    // The stretches inside, merged, beyond the loop's kerf.
+    inside.retain(|i| i.1 > skip && i.0 < length);
+    inside.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut merged: Vec<(f64, f64)> = vec![];
+    for (s0, s1) in inside {
+        let (s0, s1) = (s0.max(skip), s1.min(length));
+        match merged.last_mut() {
+            Some(last) if s0 <= last.1 => last.1 = last.1.max(s1),
+            _ => merged.push((s0, s1)),
+        }
+    }
+    for &(s0, s1) in merged.iter().filter(|(s0, s1)| s1 - s0 > tolerance) {
+        // One crossing (the end of the straight part and the start of the
+        // arc are the same place).
+        let mut here: Vec<&(f64, P2, bool)> = crossings
+            .iter()
+            .filter(|c| c.0 >= s0 - tolerance && c.0 <= s1 + tolerance)
+            .collect();
+        here.sort_by(|x, y| x.0.total_cmp(&y.0));
+        here.dedup_by(|x, y| (x.0 - y.0).abs() <= tolerance);
+        let [(s, u, straight)] = here.as_slice() else {
+            return Some(DoglegFault::Along {
+                from: at(s0),
+                to: at(s1),
+                inside_mm: s1 - s0,
+                crossings: here.len(),
+            });
+        };
+        let sine = cross2(d, *u).abs();
+        if *straight && s1 - s0 > kerf / sine + tolerance {
+            return Some(DoglegFault::Long {
+                at: at(*s),
+                inside_mm: s1 - s0,
+                allowed_mm: kerf / sine,
+                angle_deg: sine.asin().to_degrees(),
+            });
+        }
+    }
+    // The last kerf width: in uncut skeleton.
+    let (p, q) = (at((length - kerf).max(skip)), out.q);
+    let mut to_lead_in = f64::INFINITY;
+    if let Some((a, b)) = lead_in.line {
+        to_lead_in = to_lead_in.min(segment_segment(p, q, a, b));
+    }
+    if let Some((a, b, c, ccw)) = lead_in.arc {
+        let arc = Edge::Arc {
+            a,
+            b,
+            c,
+            r: (a[0] - c[0]).hypot(a[1] - c[1]),
+            ccw,
+        };
+        to_lead_in = to_lead_in.min(segment_arc(p, q, &arc));
+    }
+    if to_lead_in < r - tolerance {
+        return Some(DoglegFault::End {
+            what: "lead-in",
+            distance_mm: to_lead_in,
+            needed_mm: r,
+        });
+    }
+    if let Some(pierce) = lead_in.pierce {
+        let distance = point_segment(pierce, p, q);
+        if distance < crater - tolerance {
+            return Some(DoglegFault::End {
+                what: "pierce point",
+                distance_mm: distance,
+                needed_mm: crater,
+            });
+        }
+    }
+    None
 }
 
 /// An arc of the kerf path round a drawn outside corner: its radius is the

@@ -140,6 +140,88 @@ fn block_lines(event: &Event) -> usize {
     }
 }
 
+/// A feed in mm/min as an operator reads it: to 0.001 mm/min (so a feed
+/// just over a limit does not read as the limit), no trailing zeros.
+fn feed_words(feed_mm_min: f64) -> String {
+    format!("{}", (feed_mm_min * 1000.).round() / 1000.)
+}
+
+/// The refusal of a move that feeds one machine axis faster than the
+/// machine's declared limit for it (`Machine.max_axis_feed_mm_min`, #518):
+/// the operation, what kind of move, the axis's feed and its limit in
+/// mm/min, and which feed to lower and below what. The axis feed of a
+/// nominal move is proportional to its programmed feed
+/// (`PreparedCurve::nominal_axis_feed`), so the programmed feed that puts
+/// the axis at its limit is `feed x limit / axis feed`; the check refuses
+/// that feed too (a move on the limit cannot be shown within it), so the
+/// words say "below".
+fn axis_feed_refusal(
+    motion: &crate::motion::Motion,
+    feed_mm_min: f64,
+    source: bool,
+    axis: usize,
+    axis_feed_mm_min: f64,
+    state: crate::motion::AxisFeedState,
+    limit_mm_min: f64,
+) -> String {
+    use crate::motion::MoveKind;
+    let letter = ["X", "Y", "Z"][axis];
+    let traverse = motion.feed_mm_min.is_none();
+    let (what, setting) = match motion.kind {
+        MoveKind::Plunge => (
+            "a plunge or ramp",
+            "its plunge or ramp feed (plunge_mm_min, or the entry's own feed)",
+        ),
+        MoveKind::Cut => ("a cutting move", "its cutting feed"),
+        MoveKind::Tap | MoveKind::Thread => (
+            "a tapping or threading move",
+            "its spindle speed (the feed is the lead x rpm)",
+        ),
+        MoveKind::Rapid | MoveKind::Shift if traverse => (
+            "a traverse",
+            "the machine's traverse feed (Machine.traverse_feed_mm_min)",
+        ),
+        MoveKind::Rapid | MoveKind::Shift => ("a fed traverse", "its traverse feed"),
+        MoveKind::Lead => ("a lead-in or lead-out", "the feed its leads run at"),
+        MoveKind::Link => ("a link move", "the feed its links run at"),
+        MoveKind::Retract => ("a retract", "the feed it retracts at"),
+        MoveKind::Air => ("an air move", "the feed its air moves run at"),
+        MoveKind::Mark => ("a marking move", "its marking feed"),
+        _ => ("a probing move", "the probing feed"),
+    };
+    // Below this programmed feed the axis is within its limit; shown to
+    // 0.1 mm/min rounded down, so the number said is itself below it.
+    let below = feed_mm_min * limit_mm_min / axis_feed_mm_min;
+    let below = ((below * 10. + 1e-6).floor() / 10.).max(0.);
+    let over = match state {
+        crate::motion::AxisFeedState::Exceeded => format!(
+            "faster than the machine's {letter} axis allows (at most {} mm/min, Machine.max_axis_feed_mm_min)",
+            feed_words(limit_mm_min)
+        ),
+        _ => format!(
+            "on the limit of the machine's {letter} axis ({} mm/min, Machine.max_axis_feed_mm_min), too close to show it within",
+            feed_words(limit_mm_min)
+        ),
+    };
+    if source {
+        format!(
+            "{}: {what} (move {}) feeds {letter} at {} mm/min, {over}: lower {setting} below {} mm/min",
+            motion.operation,
+            motion.id,
+            feed_words(axis_feed_mm_min),
+            feed_words(below)
+        )
+    } else {
+        format!(
+            "{}: as the post wrote it, {what} (move {}) feeds {letter} at {} mm/min, {over} (the written feed and coordinates, rounded to the output's decimals, can make a move faster than planned): lower {setting} below {} mm/min, or write more decimals",
+            motion.operation,
+            motion.id,
+            feed_words(axis_feed_mm_min),
+            feed_words(below)
+        )
+    }
+}
+
 fn cancelled(cancel: &impl CancelSignal) -> Result<(), String> {
     if cancel.is_cancelled() {
         Err("post cancelled; batch not committed".into())
@@ -695,13 +777,14 @@ impl IntentChecker {
         )?;
         for (axis, (peak, state)) in peaks.into_iter().enumerate() {
             if state != crate::motion::AxisFeedState::Within {
-                return Err(format!(
-                    "{} motion {} nominal axis {} feed {peak:.9} mm/min is {:?} at configured limit {:.9}; no batch committed",
-                    if source { "source" } else { "decoded" },
-                    motion.id,
-                    ["X", "Y", "Z"][axis],
+                return Err(axis_feed_refusal(
+                    motion,
+                    feed,
+                    source,
+                    axis,
+                    peak,
                     state,
-                    checks.limits_mm_min[axis]
+                    checks.limits_mm_min[axis],
                 ));
             }
         }
@@ -1117,6 +1200,7 @@ impl IntentChecker {
             deviation_bound_mm: deviation,
             control_effects: Some(control_effects),
             cycle_event_index,
+            opens_cycle: matches!(expected, Event::Cycle { .. }) && !lines.is_empty(),
         });
         Ok(chunk)
     }
@@ -2217,3 +2301,7 @@ mod travel_tests;
 #[cfg(test)]
 #[path = "post_intent/lead_tests.rs"]
 mod lead_tests;
+
+#[cfg(test)]
+#[path = "post_intent/axis_feed_tests.rs"]
+mod axis_feed_tests;

@@ -44,7 +44,7 @@ nc = job.post_nc("lathe", machine=machine, post=f.FanucLathePost,
 | Feeds | `G99 F<mm/rev>` with `TurningSetup(feed_per_rev=True)`, else `G98` and `F` per minute | |
 | Words | X diameters, `I` and `K` radius values (incremental); every dimensional word with a decimal point | Parameter DIA (No. 1006#3) for X |
 | Rapids | `G0` along X or Z only | G00 may run each axis at its own rate (parameter LRP, No. 1401#1) |
-| Threading | `G32 X Z F<lead>` | |
+| Threading | `G32 X Z F<lead>`, the lead to 4 decimals of a millimetre or 6 of an inch (`F0.076923` for 1/2-13 UNC) | Increment system IS-B (3 decimal mm, 4 decimal inch axis words): its lead range, "Metric input 0.0001 to 500.0000 mm, Inch input 0.000001 to 9.999999 inch" (B-64604EN-1/01, 3.2, Table 3.2 (a), p. 25). Another increment system: declare `thread_lead_decimals` from the control's manual. Inch leads are F, not E, in this program format (same manual, 4.1.2.1, p. 40) |
 | Nose compensation | `TurnFinish(compensation="wear")`: `G1 G42 X Z F` on the entry, `G1 G40 X Z F` on the retract (G41 inside) | The offset's R holds only the wear, its T the tip direction |
 
 Finishing follows the profile's arcs, and the nose rolling round sharp

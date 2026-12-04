@@ -414,41 +414,101 @@ impl ContourPlan {
         )?;
         let mut nodes = 0;
         let mut tests = 0;
-        for ring in &loops {
+        let mut verify = |curve: Curve| {
+            let motion = Motion {
+                id: first_id,
+                operation: op.id.clone(),
+                tool: op.tool.clone(),
+                curve,
+                kind: MoveKind::Cut,
+                feed_mm_min: Some(op.feed_mm_min),
+            };
+            let checked = scene.verify_motion(&tool, &motion, cancel)?;
+            nodes += checked.nodes;
+            tests += checked.boundary_tests;
+            Ok::<_, String>(checked.unclear)
+        };
+        for (index, ring) in loops.iter().enumerate() {
             let start = ring[0].curve(target).start();
             let finish = ring.last().unwrap().curve(target).end();
-            let curves = ring.iter().map(|s| s.curve(target)).chain([
-                Curve::Line {
-                    start: lead_point(ring, target, op.lead_in_mm, false),
-                    end: start,
-                },
-                Curve::Line {
-                    start: finish,
-                    end: lead_point(ring, target, op.lead_out_mm, true),
-                },
+            // A lead is a straight line tangent to the path where it starts
+            // (in) or ends (out), of the given length.
+            let lead = |length: f64, out: bool| {
+                if out {
+                    Curve::Line {
+                        start: finish,
+                        end: lead_point(ring, target, length, true),
+                    }
+                } else {
+                    Curve::Line {
+                        start: lead_point(ring, target, length, false),
+                        end: start,
+                    }
+                }
+            };
+            let curves = ring.iter().map(|s| (None, s.curve(target))).chain([
+                (Some(false), lead(op.lead_in_mm, false)),
+                (Some(true), lead(op.lead_out_mm, true)),
             ]);
-            for curve in curves {
+            for (which, curve) in curves {
                 if matches!(curve,Curve::Line{start,end} if start==end) {
                     continue;
                 }
-                let motion = Motion {
-                    id: first_id,
-                    operation: op.id.clone(),
-                    tool: op.tool.clone(),
-                    curve,
-                    kind: MoveKind::Cut,
-                    feed_mm_min: Some(op.feed_mm_min),
+                let Some(check) = verify(curve)? else {
+                    continue;
                 };
-                let checked = scene.verify_motion(&tool, &motion, cancel)?;
-                nodes += checked.nodes;
-                tests += checked.boundary_tests;
-                if let Some(check) = checked.unclear {
+                // Said in the job's words (#496): which move of which loop,
+                // where, and what to change, not the checker's record.
+                let at = check
+                    .findings
+                    .first()
+                    .and_then(|f| f.witness.as_ref())
+                    .map_or(String::new(), |w| {
+                        format!(
+                            " at X{:.3} Y{:.3} Z{:.3}",
+                            w.tip_mm[0], w.tip_mm[1], w.tip_mm[2]
+                        )
+                    });
+                let verdict = if check.status == verification::Status::Violation {
+                    "would cut into the part"
+                } else {
+                    "is not shown clear of the part"
+                };
+                let Some(out) = which else {
                     return Err(format!(
-                        "contour protected-part continuous admission {:?}; change cutter/lead/geometry or tolerance: {:?}",
-                        check.status,
-                        check.findings.first()
+                        "contour {}, loop {index}: the cutter {verdict}{at} on the contour path itself (protected-part continuous admission): the path does not fit this cutter there; use a smaller cutter or a smaller radial allowance, or correct the region",
+                        op.id
                     ));
+                };
+                let (name, field, length, place) = if out {
+                    ("lead-out", "lead_out_mm", op.lead_out_mm, "ends")
+                } else {
+                    ("lead-in", "lead_in_mm", op.lead_in_mm, "starts")
+                };
+                // The longest straight lead that fits: a shorter lead is a
+                // part of a longer one, so the fitting lengths are an
+                // interval from 0, found by bisection to a micrometre.
+                let (mut fits, mut over) = (0., length);
+                while over - fits > 1e-3 {
+                    let mid = 0.5 * (fits + over);
+                    if verify(lead(mid, out))?.is_none() {
+                        fits = mid;
+                    } else {
+                        over = mid;
+                    }
                 }
+                let fits = (fits * 1000.).floor() / 1000.;
+                let fix = if fits > 0. {
+                    format!("at most {fits} mm of it fits here: shorten {field} to {fits}")
+                } else {
+                    format!(
+                        "no straight lead fits here: set {field} to 0 (the cut then starts on the wall)"
+                    )
+                };
+                return Err(format!(
+                    "contour {}, loop {index}: the {name}, a straight line of {length} mm tangent to the path where it {place}, {verdict}{at} (protected-part continuous admission). A straight lead leaves a wall that curves towards the cutter (a round bore, a rounded corner, a notch) at once: {fix}; or use a smaller cutter",
+                    op.id
+                ));
             }
         }
         let mut report = ContourReport {

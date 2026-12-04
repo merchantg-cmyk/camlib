@@ -172,6 +172,59 @@ fn contour_does_not_silently_erase_holes_or_admit_a_lead_through_retained_materi
     bad.lead_in_mm = 2.;
     assert!(plan(bad).unwrap_err_string().contains("admission"));
 }
+
+#[test]
+fn a_straight_lead_that_leaves_a_round_bore_is_refused_with_the_length_that_fits() {
+    // #496: inside the 8 mm bore (radius 4) with the 4 mm cutter the tool
+    // centre runs on a circle of radius 2. A straight lead tangent to that
+    // circle leaves it at once: its point at distance t along the tangent
+    // is sqrt(4 + t^2) from the centre. A 1 mm lead-in puts the cutter's
+    // edge 0.236 mm into the wall. The refusal names the lead, the loop and
+    // the length that fits, not the checker's record.
+    let mut op = operation();
+    op.boundaries = Boundaries::Holes;
+    op.lead_in_mm = 1.;
+    let error = plan(op.clone()).unwrap_err_string();
+    assert!(
+        error.starts_with("contour profile, loop 0: the lead-in, a straight line of 1 mm tangent to the path where it starts, would cut into the part")
+            && error.contains("A straight lead leaves a wall that curves towards the cutter (a round bore, a rounded corner, a notch) at once: ")
+            && error.contains("; or use a smaller cutter")
+            && !error.contains("Finding {"),
+        "{error}"
+    );
+    // The length it names plans, and independently of the planner's
+    // checks its lead stays within the wall's boundary tolerance: the
+    // lead's far end is sqrt(2^2 + t^2) from the bore's centre.
+    let fits: f64 = error
+        .split("at most ")
+        .nth(1)
+        .and_then(|s| s.split(" mm of it fits here").next())
+        .map_or(0., |s| s.parse().unwrap());
+    assert!(
+        fits > 0. && error.contains(&format!("shorten lead_in_mm to {fits}"))
+            || fits == 0. && error.contains("set lead_in_mm to 0"),
+        "{error}"
+    );
+    assert!(
+        (4. + fits * fits).sqrt() + 2. <= 4. + op.boundary_tolerance_mm,
+        "{fits} leaves the bore"
+    );
+    op.lead_in_mm = fits;
+    assert!(plan(op.clone()).is_ok(), "{fits}");
+    // A few micrometres longer does not fit: the length is the longest,
+    // to the micrometre it is given in.
+    op.lead_in_mm = fits + 3e-3;
+    assert!(plan(op.clone()).unwrap_err_string().contains("the lead-in"));
+    // The lead-out is named the same way.
+    op.lead_in_mm = 0.;
+    op.lead_out_mm = 1.;
+    let error = plan(op).unwrap_err_string();
+    assert!(
+        error.contains("loop 0: the lead-out, a straight line of 1 mm tangent to the path where it ends, would cut into the part")
+            && error.contains("lead_out_mm"),
+        "{error}"
+    );
+}
 // Keep error assertions readable without requiring Debug for a native plan.
 trait ErrorString {
     fn unwrap_err_string(self) -> String;

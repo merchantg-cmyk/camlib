@@ -153,6 +153,11 @@ class ExportTest(unittest.TestCase):
         self.assertEqual(report["target_id"], "pocket-target")
         self.assertIn("material gouge definite_excess on target pocket-target", message)
         self.assertNotIn("None", message)
+        # #495: a definite gouge says where and how deep, and is offered
+        # neither an acceptance nor a tolerance change.
+        self.assertRegex(message, r"cuts the part [0-9.]+ to [0-9.]+ mm below its surface at X-?[0-9.]+ Y-?[0-9.]+")
+        self.assertNotIn("accept=", message)
+        self.assertNotIn("_tolerance_mm", message)
 
 
 class DescribeTest(unittest.TestCase):
@@ -207,6 +212,81 @@ class DescribeTest(unittest.TestCase):
         stock = dict(finding=dict(kind="stock_contact", object_id="stock"), cell_range=[0, 1, 0, 1])
         self.assertEqual(describe(dict(status="violation", findings=[scene])), "fixture_contact vise")
         self.assertEqual(describe(dict(status="uncertain", findings=[stock])), "stock_contact stock")
+
+    def test_a_violation_is_never_offered_an_acceptance(self):
+        # #495: only uncertainty may be accepted from the refusal's advice.
+        collision = dict(completed=5, status="violation", findings=[dict(kind="fixture_contact", object_id="vise")])
+        unsure = dict(completed=3, status="uncertain", findings=[dict(kind="stock_contact", object_id="stock")])
+        for results in ([collision], [unsure, collision]):
+            with self.subTest(statuses=[r["status"] for r in results]):
+                text = str(ExportRefused(results, {r["status"] for r in results}))
+                self.assertNotIn("accept=", text)
+                self.assertIn("fix the job: a violation is not released by accepting it", text)
+                # The violation is the first result shown.
+                self.assertIn("first at move 5: fixture_contact vise", text)
+        text = str(ExportRefused([unsure], {"uncertain"}))
+        self.assertIn("fix the job, or pass accept={'uncertain'} to release it anyway", text)
+
+    def test_definite_gouge_names_the_deepest_cell_and_the_moves_there(self):
+        report = dict(
+            target_id="part",
+            complete=True,
+            gouge=self.summary("definite_excess", definite=111, possible=1276),
+            residual=self.summary("within_tolerance"),
+            deepest_gouge=dict(
+                cell_index=7,
+                xy_mm=[20.5, 17.0, 21.0, 17.5],
+                actual_height_mm=[11.9984, 12.0016],
+                gouge_height_mm=[7.9984, 8.0016],
+            ),
+            sweep_proof=dict(
+                tolerance_mm=0.001,
+                surface_error_mm=0.0008,
+                proven_moves=91,
+                unproven_moves=6,
+                history_complete=True,
+                decided_cells=0,
+                gouge_moves=[103, 104, 105, 114, 115, 116, 117, 118, 119, 120],
+            ),
+        )
+        text = describe(dict(completed=97, status="violation", findings=[report]))
+        self.assertEqual(
+            text,
+            "material gouge definite_excess on target part (definite 111 cells, possible-only 1276 cells); "
+            "the program cuts the part 7.998 to 8.002 mm below its surface at X20.750 Y17.250 (the deepest cell, "
+            "X20.500..21.000 Y17.000..17.500); the moves not proven to clear the part that reach that deep there: "
+            "103, 104, 105, 114, 115, 116, 117, 118 and 2 more; change the tool, its offset or allowance, or the "
+            "operation that cuts there",
+        )
+
+    def test_tangent_moves_name_the_gouge_tolerance_that_proves_them(self):
+        # The per-move proof shrinks the tool by a = (t - e) / sqrt(2) and
+        # grows it by e, so a flat end touching a wall d into it is proven
+        # only for t > e + sqrt(2) (e + d); d is up to hypot(0.0005, 0.0005)
+        # at 3 decimals.
+        e = 0.00088
+        report = dict(
+            target_id="plate",
+            complete=True,
+            gouge=self.summary("possible_excess", possible=2126),
+            residual=self.summary("within_tolerance"),
+            sweep_proof=dict(
+                tolerance_mm=0.001,
+                surface_error_mm=e,
+                proven_moves=107,
+                unproven_moves=184,
+                history_complete=True,
+                decided_cells=0,
+            ),
+        )
+        text = describe(dict(completed=291, status="uncertain", findings=[report]))
+        exact = e + 2**0.5 * e
+        rounded = e + 2**0.5 * (e + (2 * 0.0005**2) ** 0.5)
+        self.assertIn("per-move proof: 184 of 291 moves not proven within 0.001 mm", text)
+        self.assertIn(f"{exact:.4f} mm on exact coordinates, {rounded:.4f} mm at 3 decimals", text)
+        self.assertEqual((f"{exact:.4f}", f"{rounded:.4f}"), ("0.0021", "0.0031"))
+        self.assertIn("MaterialCheck(options=Options(gouge_tolerance_mm=...))", text)
+        self.assertNotIn("comparison_tolerance_mm", text)
 
     def test_result_without_findings_never_prints_none(self):
         text = describe(dict(completed=4, status="uncertain", findings=[]))

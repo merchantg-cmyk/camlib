@@ -758,7 +758,7 @@ def _eval_pcurve_uv(top_edge, face_shape, ori, tm, ref_t, ref_pt, skip_line=Fals
     from OCP.GeomAbs import GeomAbs_Line
     from OCP.TopoDS import TopoDS
 
-    adapt2d = BRepAdaptor_Curve2d(TopoDS.Edge_s(top_edge.Oriented(ori)), face_shape)
+    adapt2d = BRepAdaptor_Curve2d(TopoDS.Edge(top_edge.Oriented(ori)), face_shape)
     if skip_line and adapt2d.GetType() == GeomAbs_Line:
         return None
     pt = list(adapt2d.Value(tm).Coord())
@@ -1219,7 +1219,7 @@ def _straighten_seams(faces, splines, surface_bounds, budget, cancel):
 
     def read_pcurve(edge, orientation, face_fwd):
         """Read one side of a seam edge, returning `(oriented, curve, first, last, start, end)` or None."""
-        oriented = TopoDS.Edge_s(edge.Oriented(orientation))
+        oriented = TopoDS.Edge(edge.Oriented(orientation))
         curve = BRepAdaptor_Curve2d(oriented, face_fwd)
         first = curve.FirstParameter()
         last = curve.LastParameter()
@@ -1317,7 +1317,10 @@ def _straighten_seams(faces, splines, surface_bounds, budget, cancel):
         _check_cancel(cancel)
         # UpdateEdge writes (C1, C2) to the surface's (FORWARD, REVERSED) slots, while
         # BRepAdaptor_Curve2d composes with F's orientation: unwrap F to FORWARD.
-        face_fwd = TopoDS.Face_s(face.wrapped.Oriented(TopAbs_FORWARD))
+        # OCCT 7.9 made TopoDS a namespace of cast functions (#494): OCP 7.9.3 binds
+        # each as both TopoDS.Face and TopoDS.Face_s, OCP 8 only as TopoDS.Face. The
+        # adapter supports OCP >= 7.9.3.1 (docs/python.md), so the plain name is used.
+        face_fwd = TopoDS.Face(face.wrapped.Oriented(TopAbs_FORWARD))
         seam_corners = _face_seam_corners(face, face_fwd)
         if not seam_corners:
             continue

@@ -32,6 +32,8 @@ mod control;
 mod corners;
 mod lead_placement;
 mod leads;
+mod reach;
+mod sheet;
 mod skeleton;
 mod tip_up;
 pub use bridges::{BridgeReport, Bridges};
@@ -375,7 +377,22 @@ pub struct ThermalCutReport {
     /// The common lines, in cutting order (empty unless `common_line`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub common_lines: Vec<CommonLineReport>,
+    /// The loops a negative `overcut_mm` leaves the beam off before they
+    /// close, and how much of each loop's path is not cut (empty unless the
+    /// overcut is negative).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stopped_short: Vec<StoppedShort>,
     pub diagnostics: Vec<String>,
+}
+
+/// A loop cut short by a negative overcut: its path's last `uncut_mm` is
+/// not cut (the arc ramping down closes it, within a kerf of the start).
+#[derive(Clone, Debug, Serialize)]
+pub struct StoppedShort {
+    pub part: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hole: Option<usize>,
+    pub uncut_mm: f64,
 }
 
 enum Step {
@@ -457,6 +474,68 @@ fn part_of(c: &Curve, t0: f64, t1: f64) -> Curve {
             sweep_rad: sweep_rad * (t1 - t0),
         },
     }
+}
+
+/// Where the cut leaves a loop for its lead-out, and its direction there:
+/// the loop's close, on round it by a positive `overcut` or back from it by
+/// a negative one, as the loop's cut is built in `ThermalCutPlan::prepare`
+/// (the same arithmetic), so the lead-out is measured on the sheet where it
+/// is cut (#485).
+fn loop_end(strokes: &[Stroke], overcut: f64, guard: f64) -> ([f64; 2], [f64; 2]) {
+    let length: f64 = strokes.iter().map(crate::profiles::stroke_length).sum();
+    let mut end = (strokes[0].a, strokes[0].tangent(false));
+    // A negative overcut stops that far before the loop closes.
+    let mut short = (-overcut).clamp(0., 0.5 * length);
+    let mut kept = strokes.len();
+    while short > guard && kept > 0 {
+        let stroke_length = crate::profiles::stroke_length(&strokes[kept - 1]);
+        if stroke_length > short + guard {
+            break;
+        }
+        short -= stroke_length;
+        kept -= 1;
+    }
+    if kept > 0 {
+        let s = strokes[kept - 1];
+        end = if short > guard {
+            let f = 1. - short / crate::profiles::stroke_length(&s);
+            let e = crate::profiles::stroke_point(&s, f);
+            (
+                e,
+                Stroke {
+                    a: e,
+                    b: s.b,
+                    arc: s.arc,
+                }
+                .tangent(false),
+            )
+        } else {
+            (s.b, s.tangent(true))
+        };
+    }
+    // Overcut: on around the loop from its start.
+    let mut left = overcut.clamp(0., length);
+    for s in strokes {
+        if left <= guard {
+            break;
+        }
+        let stroke_length = crate::profiles::stroke_length(s);
+        let f = (left / stroke_length).min(1.);
+        let e = crate::profiles::stroke_point(s, f);
+        let tangent = if f >= 1. {
+            s.tangent(true)
+        } else {
+            Stroke {
+                a: e,
+                b: s.b,
+                arc: s.arc,
+            }
+            .tangent(false)
+        };
+        end = (e, tangent);
+        left -= stroke_length * f;
+    }
+    end
 }
 
 fn cross(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -779,9 +858,21 @@ impl ThermalCutPlan {
         let error = source.summary().boundary_error_mm;
         let margin = op.boundary_tolerance_mm / 2.;
         if 2. * error + margin + guard > op.boundary_tolerance_mm {
-            return Err(
-                "thermal cut CAD/source uncertainty exceeds boundary tolerance budget".into(),
-            );
+            // The budget: twice the source error, half the tolerance as the
+            // kerf margin and the planning guard (16 x tolerance_mm) must fit
+            // in boundary_tolerance_mm (#489: name the values and the change).
+            let needed = 2. * (2. * error + guard);
+            let raise = if needed <= 0.1 {
+                format!(
+                    "raise boundary_tolerance_mm to at least {needed:.4} (it may be at most 0.1, and tolerance_mm at most a 64th of it), or "
+                )
+            } else {
+                String::new()
+            };
+            return Err(format!(
+                "thermal cut {}: the parts' boundary error {error:.4} mm (how far the drawn boundary may be from the true one: the CAD export's max_error_mm, or the largest gap a DXF join_tolerance_mm closed) needs a boundary_tolerance_mm of at least {needed:.4} mm (twice the error twice, the kerf margin of half the tolerance and 16 x tolerance_mm), and it is {} mm: {raise}give the parts with a smaller error (export with a smaller max_error_mm, close the drawing's gaps)",
+                op.id, op.boundary_tolerance_mm
+            ));
         }
         let offset = kerf / 2. + error + margin;
         let definition = source.definition().clone();
@@ -901,6 +992,73 @@ impl ThermalCutPlan {
         }
         if loops.is_empty() {
             return Err("thermal cut has no part loops".into());
+        }
+        // Every loop reaches its whole boundary (#487): a notch or slot
+        // narrower than the kerf keeps the offset loop and its topology, but
+        // the loop runs across its mouth and leaves it uncut. Measured on
+        // the boundary itself, against the loop's path; the kerf's own
+        // rounding of inside corners is expected (see `reach.rs`).
+        for lp in &loops {
+            if cancel.is_cancelled() {
+                return Err("thermal cut planning cancelled".into());
+            }
+            let component = &definition.components[lp.part];
+            let boundary = Stroke::from_boundary(match lp.hole {
+                Some(h) => &component.holes[h],
+                None => &component.outer,
+            });
+            if let Some(u) = reach::unreached(
+                &boundary,
+                lp.hole.is_some(),
+                &lp.strokes,
+                offset,
+                op.boundary_tolerance_mm,
+                (kerf / 8.).max(guard),
+            ) {
+                return Err(format!(
+                    "thermal cut {}: {}: the {kerf} mm kerf cannot reach {:.3} mm of it near ({:.3}, {:.3}), where {:.3} mm of material would be left: a notch, slot or gap narrower than the kerf (its opening is {:.3} mm), which the kerf path crosses instead of entering. Widen it in the drawing to at least {:.3} mm (the kerf and twice boundary_tolerance_mm), leave it out of the drawing, or cut with a narrower kerf",
+                    op.id,
+                    loop_name(lp),
+                    u.length_mm,
+                    u.at[0],
+                    u.at[1],
+                    u.left_mm,
+                    u.opening_mm,
+                    kerf + 2. * op.boundary_tolerance_mm,
+                ));
+            }
+        }
+        // Every loop's cut lies on the sheet with its kerf (#517), as its
+        // pierce and leads do (#485, `thermal/sheet.rs`): an edge of a part
+        // drawn on the sheet's edge has its kerf path half a kerf beyond it,
+        // so the whole kerf runs off the plate with the beam on (a plasma
+        // arc loses its transfer there, a laser cuts the table). Refused
+        // before any move, naming the loop, the point furthest out, the
+        // edge and how far to move the part in.
+        let sheet_rim = sheet::Sheet::new(spec, kerf, op.tolerance_mm);
+        for lp in &loops {
+            let mut worst: Option<sheet::Off> = None;
+            for s in &lp.strokes {
+                if let Err(off) = sheet_rim.curve(&s.curve(0.))
+                    && worst.as_ref().is_none_or(|w| off.by_mm > w.by_mm)
+                {
+                    worst = Some(off);
+                }
+            }
+            if let Some(off) = worst {
+                return Err(format!(
+                    "thermal cut {}: {}: {}",
+                    op.id,
+                    loop_name(lp),
+                    off.refusal_with(
+                        "cut",
+                        &format!(
+                            "the kerf path runs half a kerf outside the part, so an edge drawn on the sheet's edge is cut with its kerf off the plate. Move the part at least {:.3} mm in from that edge, so the whole kerf lands on the plate, or use a larger sheet",
+                            off.by_mm
+                        )
+                    )
+                ));
+            }
         }
         // Common lines: each group of parts joined by them gets one
         // outline, and each shared edge one open cut.
@@ -1238,6 +1396,8 @@ impl ThermalCutPlan {
         let kerf_probe = probe_tool(kerf, thickness + 1.).prepare()?;
         let pierce_clearance = op.pierce_clearance_mm.unwrap_or(kerf);
         let crater_probe = probe_tool(kerf + 2. * pierce_clearance, thickness + 1.).prepare()?;
+        // The sheet the pierces and leads must lie on (#485).
+        let sheet = sheet::Sheet::new(spec, kerf, op.tolerance_mm);
         let probe = |tool: &crate::tool::PreparedAssembly,
                      curve: Curve,
                      what: &str|
@@ -1316,6 +1476,7 @@ impl ThermalCutPlan {
         // Edge starts: how many, and the straight kerfs cut so far (centre
         // lines), which a later loop may start over.
         let mut edge_starts = 0usize;
+        let mut stopped_short = vec![];
         let mut cut_kerfs: Vec<([f64; 2], [f64; 2])> = vec![];
         for (index, &l) in order.iter().enumerate() {
             if l >= loops.len() {
@@ -1325,6 +1486,7 @@ impl ThermalCutPlan {
                     probe: &probe,
                     kerf_probe: &kerf_probe,
                     crater_probe: &crater_probe,
+                    sheet: &sheet,
                     lead_mm: op.lead_in.length_mm,
                     top,
                     z_check,
@@ -1527,7 +1689,65 @@ impl ThermalCutPlan {
                 }
                 Ok(())
             };
-            let clear_at = |strokes: &[Stroke]| clear_with(strokes, lin, true);
+            // The pierce point and the leads on the sheet, with their kerf
+            // (#485, `thermal/sheet.rs`); the lead-out where it leaves the
+            // loop, after the overcut. `edge`: an edge start, whose straight
+            // lead-in begins beyond the sheet's edge on purpose and fires
+            // without a pierce.
+            let on_sheet = |strokes: &[Stroke], lin: Lead, edge: bool| -> Result<(), String> {
+                let settled = settle(strokes, &lin);
+                let strokes = settled.as_deref().unwrap_or(strokes);
+                let (start, t) = (strokes[0].a, strokes[0].tangent(false));
+                let lead = leads::lead_in(start, t, scrap(t), &lin);
+                let pierce = beside(lead.pierce, lead.dir);
+                let flat = |p: [f64; 2]| at_z(p, z_cut);
+                if !edge {
+                    sheet.point(pierce).map_err(|o| o.refusal("pierce point"))?;
+                    if lin.length_mm > 0. {
+                        sheet
+                            .curve(&line(flat(pierce), flat(lead.a)))
+                            .map_err(|o| o.refusal("lead-in"))?;
+                    }
+                }
+                if lin.radius_mm > 0. {
+                    sheet
+                        .curve(&Curve::Arc {
+                            start: flat(lead.a),
+                            end: flat(start),
+                            center: flat(lead.center),
+                            plane: Plane::Xy,
+                            sweep_rad: side * lin.sweep_rad(),
+                        })
+                        .map_err(|o| o.refusal("lead-in"))?;
+                }
+                let (e, te) = if skips(strokes, &lin) {
+                    let last = strokes[strokes.len() - 1];
+                    (last.a, last.tangent(false))
+                } else {
+                    loop_end(strokes, op.overcut_mm, guard)
+                };
+                let out = leads::lead_out(e, te, scrap(te), &lout);
+                if lout.radius_mm > 0. {
+                    sheet
+                        .curve(&Curve::Arc {
+                            start: flat(e),
+                            end: flat(out.b),
+                            center: flat(out.center),
+                            plane: Plane::Xy,
+                            sweep_rad: side * lout.sweep_rad(),
+                        })
+                        .map_err(|o| o.refusal("lead-out"))?;
+                }
+                if lout.length_mm > 0. {
+                    sheet
+                        .curve(&line(flat(out.b), flat(beside(out.q, out.dir))))
+                        .map_err(|o| o.refusal("lead-out"))?;
+                }
+                Ok(())
+            };
+            let clear_at = |strokes: &[Stroke]| {
+                clear_with(strokes, lin, true).and_then(|()| on_sheet(strokes, lin, false))
+            };
             // Chain cutting, the beam still on from the last outline: this
             // outline starts where a link reaches it, the shortest first.
             // Its possible starts are its stroke ends and the middles of
@@ -1690,19 +1910,16 @@ impl ThermalCutPlan {
                             }
                         }
                     }
+                    let edge_in = Lead {
+                        length_mm: reach,
+                        ..lin
+                    };
                     if reach <= edge.max_lead_mm
                         && edge_lead
                             .as_ref()
                             .is_none_or(|(best, _)| reach < *best - guard)
-                        && clear_with(
-                            &r,
-                            Lead {
-                                length_mm: reach,
-                                ..lin
-                            },
-                            false,
-                        )
-                        .is_ok()
+                        && clear_with(&r, edge_in, false).is_ok()
+                        && on_sheet(&r, edge_in, true).is_ok()
                     {
                         edge_lead = Some((reach, r));
                     }
@@ -1737,9 +1954,18 @@ impl ThermalCutPlan {
                 };
                 let mut chosen = first.rotate(&strokes);
                 if clear_at(&chosen).is_err() {
+                    // Clear of the parts but not on the sheet: say why the
+                    // start that would have been taken was not.
+                    let off_sheet = clear_with(&chosen, lin, true).is_ok();
                     for start in allowed {
                         let r = start.rotate(&strokes);
                         if clear_at(&r).is_ok() {
+                            if off_sheet {
+                                diagnostics.push(format!(
+                                    "{}: the leads at the first start lead_placement allows are off the sheet; started at the next one, where they are on it",
+                                    loop_name(lp)
+                                ));
+                            }
                             chosen = r;
                             break;
                         }
@@ -1748,6 +1974,13 @@ impl ThermalCutPlan {
                 leads_moved += usize::from(chosen[0].a != strokes[0].a);
                 strokes = chosen;
             } else if clear_at(&strokes).is_err() {
+                // The loop's own start clear of the parts: it was moved for
+                // the sheet (#485).
+                let where_ = if clear_with(&strokes, lin, true).is_ok() {
+                    "clear of the parts and on the sheet"
+                } else {
+                    "clear of the parts"
+                };
                 // Straight strokes only: a hole bounded by arcs keeps the
                 // center pierce below (small round holes).
                 let mut by_length: Vec<usize> = (0..strokes.len())
@@ -1804,13 +2037,13 @@ impl ThermalCutPlan {
                 if let Some(r) = at_corner {
                     strokes = r;
                     diagnostics.push(format!(
-                        "part {} hole {:?}: in-line leads moved from the loop's start to a corner, where they are clear of the parts",
+                        "part {} hole {:?}: in-line leads moved from the loop's start to a corner, where they are {where_}",
                         lp.part, lp.hole
                     ));
                 } else if let Some(r) = found {
                     strokes = r;
                     diagnostics.push(format!(
-                        "part {} hole {:?}: leads moved from the loop's start to the middle of an edge, where they are clear of the parts",
+                        "part {} hole {:?}: leads moved from the loop's start to the middle of an edge, where they are {where_}",
                         lp.part, lp.hole
                     ));
                 } else if let Some(r) = fallback {
@@ -1861,6 +2094,7 @@ impl ThermalCutPlan {
                 Ok(())
             } else {
                 probe(&crater_probe, crater(pierce), "pierce point")
+                    .and_then(|()| sheet.point(pierce).map_err(|o| o.refusal("pierce point")))
             };
             if let Err(error) = first {
                 // In a hole: pierce at its center instead (Hypertherm's
@@ -1889,7 +2123,9 @@ impl ThermalCutPlan {
                             }
                         })
                         .find(|l| {
-                            probe(&crater_probe, crater(geometry(*l).2), "pierce point").is_ok()
+                            let pierce = geometry(*l).2;
+                            probe(&crater_probe, crater(pierce), "pierce point").is_ok()
+                                && sheet.point(pierce).is_ok()
                         })
                 });
                 let Some(l) = fallback else {
@@ -2112,6 +2348,56 @@ impl ThermalCutPlan {
                 tags.resize(cuts.len() - 1, 0);
                 tags.push(if in_loop[k] { LOOP } else { 0 });
             }
+            // A negative overcut turns the beam off before the kerf
+            // crossing so that the slug drops as the arc ramps down
+            // (Hypertherm, "Techniques to improve small hole cut quality on
+            // carbon steel with a CNC plasma system", 2001, "Kerf crossing
+            // point": "the plasma off command is issued before crossing the
+            // kerf ... ideally the center slug should drop at the same
+            // moment that the arc extinguishes"). It is bounded by the kerf
+            // already cut at the loop's start: the beam stops where its kerf
+            // still meets the lead-in's (or the start's), so the loop is cut
+            // through by geometry alone (#487). Stopping further short leaves
+            // material joining the part to the scrap: a tab, which this does
+            // not make (micro_joints do, checked and reported).
+            let stopped = (-op.overcut_mm).max(0.);
+            if stopped > guard {
+                let stop = end.0;
+                let mut gap = (stop[0] - start[0]).hypot(stop[1] - start[1]);
+                for (c, _) in &cuts[..lead_in_moves] {
+                    let length = match *c {
+                        Curve::Arc {
+                            start,
+                            center,
+                            sweep_rad,
+                            ..
+                        } => (start[0] - center[0]).hypot(start[1] - center[1]) * sweep_rad.abs(),
+                        _ => (c.end()[0] - c.start()[0]).hypot(c.end()[1] - c.start()[1]),
+                    };
+                    let n = (length / op.boundary_tolerance_mm).ceil().max(1.) as usize;
+                    for i in 0..=n {
+                        let p = point_at(c, i as f64 / n as f64);
+                        gap = gap.min((p[0] - stop[0]).hypot(p[1] - stop[1]));
+                    }
+                }
+                let bound = kerf - op.boundary_tolerance_mm;
+                if stopped >= 0.5 * loop_length || gap > bound {
+                    return Err(format!(
+                        "thermal cut {}: part {} {}: overcut_mm {} stops the beam {stopped} mm before the loop closes, where its kerf is {gap:.3} mm from the kerf cut at the loop's start: it must stop within {bound:.3} mm of it (the {kerf} mm kerf less boundary_tolerance_mm) so the loop is cut through. A negative overcut turns the beam off just before the kerf crossing; it does not leave tabs: for parts held in the sheet use micro_joints, or set overcut_mm between -{:.3} and 0",
+                        op.id,
+                        lp.part,
+                        lp.hole.map_or("outline".into(), |h| format!("hole {h}")),
+                        op.overcut_mm,
+                        // At most the bound along the loop always meets it.
+                        bound,
+                    ));
+                }
+                stopped_short.push(StoppedShort {
+                    part: lp.part,
+                    hole: lp.hole,
+                    uncut_mm: stopped,
+                });
+            }
             // Overcut: on around the loop from its start.
             let mut left = op.overcut_mm.clamp(0., loop_length);
             for s in &strokes {
@@ -2171,6 +2457,85 @@ impl ThermalCutPlan {
             let out = leads::lead_out(e, te, ne, &lout);
             let (c_out, b) = (out.center, out.b);
             let q = beside(out.q, out.dir);
+            // A dogleg lead-out turns back towards the lead-in: it may cross
+            // the same loop's lead-in kerf, but not run along it, and must end
+            // in uncut skeleton, off the lead-in's kerf and the pierce crater
+            // (#486, `thermal/leads.rs`). Nothing else changes, so a cut
+            // without a dogleg is planned as before.
+            if lout.is_dogleg() {
+                let own = leads::OwnLeadIn {
+                    pierce: (!edge_start && !linked).then_some(pierce),
+                    line: (lin.length_mm > 0.).then_some((pierce, a)),
+                    arc: (lin.radius_mm > 0.).then_some((
+                        a,
+                        start,
+                        center,
+                        side * lin.sweep_rad() > 0.,
+                    )),
+                };
+                if let Some(fault) = leads::dogleg_fault(
+                    e,
+                    &out,
+                    &lout,
+                    kerf,
+                    kerf / 2. + pierce_clearance,
+                    &own,
+                    op.tolerance_mm,
+                ) {
+                    use leads::DoglegFault;
+                    let found = match fault {
+                        DoglegFault::Along {
+                            from,
+                            to,
+                            inside_mm,
+                            crossings,
+                        } => format!(
+                            "from ({:.3}, {:.3}) to ({:.3}, {:.3}) it runs {inside_mm:.3} mm inside the lead-in's kerf {}, over the open kerf instead of across it",
+                            from[0],
+                            from[1],
+                            to[0],
+                            to[1],
+                            if crossings == 0 {
+                                "without crossing it".to_string()
+                            } else {
+                                format!("crossing its centre line {crossings} times")
+                            }
+                        ),
+                        DoglegFault::Long {
+                            at,
+                            inside_mm,
+                            allowed_mm,
+                            angle_deg,
+                        } => format!(
+                            "it crosses the lead-in at ({:.3}, {:.3}) at {angle_deg:.1} degrees but stays {inside_mm:.3} mm inside its kerf, more than the {allowed_mm:.3} mm the crossing takes",
+                            at[0], at[1]
+                        ),
+                        DoglegFault::End {
+                            what,
+                            distance_mm,
+                            needed_mm,
+                        } => format!(
+                            "its last kerf width ends {distance_mm:.3} mm from this loop's {what}, inside {} (it must end {needed_mm:.3} mm or more from it, in uncut skeleton)",
+                            if what == "pierce point" {
+                                "the pierce crater (half a kerf and pierce_clearance_mm)"
+                            } else {
+                                "the lead-in's kerf"
+                            }
+                        ),
+                    };
+                    return Err(format!(
+                        "thermal cut {}: {}: the dogleg lead-out (Lead.line {} mm at {} degrees) from ({:.3}, {:.3}) to ({:.3}, {:.3}) runs back over the loop's own lead-in: {found}; a dogleg turns into the skeleton and ends there, crossing the lead-in's kerf at most once (Hypertherm, Thick metal cutting techniques, white paper 807850 r2, pp. 3-6): change the lead-out's angle_deg or length_mm, or the lead-in's angle so that the lead-out crosses it into the skeleton",
+                        op.id,
+                        loop_name(lp),
+                        lout.length_mm,
+                        lout.angle_deg.unwrap_or_default(),
+                        e[0],
+                        e[1],
+                        out.q[0],
+                        out.q[1],
+                    ));
+                }
+            }
             if lout.radius_mm > 0. {
                 for arc in lead_arcs(e, b, c_out, side * lout.sweep_rad(), z_cut, control) {
                     cuts.push((arc, MoveKind::Lead));
@@ -2363,6 +2728,23 @@ impl ThermalCutPlan {
                         e
                     }
                 })?;
+                // Every lead on the sheet with its kerf (#485), but the
+                // straight lead-in of an edge start, which begins beyond the
+                // sheet's edge on purpose.
+                if kind == MoveKind::Lead && !(edge_start && k == 0 && lin.length_mm > 0.) {
+                    sheet.curve(&curve).map_err(|o| {
+                        format!(
+                            "thermal cut {}: {}: {}",
+                            op.id,
+                            loop_name(lp),
+                            o.refusal(if k < lead_in_moves {
+                                "lead-in"
+                            } else {
+                                "lead-out"
+                            })
+                        )
+                    })?;
+                }
                 if wear && k == 0 {
                     steps.push_back(Step::Event(Event::CutterCompensation {
                         side: comp_side,
@@ -2840,6 +3222,7 @@ impl ThermalCutPlan {
             bridges: bridge_reports,
             bridged_groups: bridge_groups.clone(),
             common_lines,
+            stopped_short,
             diagnostics,
         };
         Ok(Self {

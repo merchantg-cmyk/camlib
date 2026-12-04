@@ -117,7 +117,13 @@ move and along any move that does not command it. A mill homed on its limits
 commands an axis by writing its word, even one equal to the current position,
 or by moving along it, but not by naming it as a parameter of an offset or
 mode setting its decoder reads as moving nothing (the Haas and FANUC header's
-`G52 X0 Y0 Z0`); the exact rule is in
+`G52 X0 Y0 Z0`). A canned-cycle block (G81-G89 with the hole's X and Y) moves
+no axis itself: the controller runs the cycle's moves from where the machine
+stands, first to the hole at the initial level, so its words command their
+axes from its first move on, as a move's own block does, and that move starts
+exactly where the machine is (#496: a program whose first hole is a G81 or G83
+straight from a home on the X minimum was refused as uncertain at X 0). The
+exact rule is in
 [the travel rule](python.md#the-travel-rule). A decoded arc
 whose words leave an endpoint gap is known to that gap either side of its
 nominal circle.

@@ -1,6 +1,8 @@
 //! Turning (lathe): axisymmetric stock, turning tools and operations in the
 //! XZ plane (x = radius, z = the spindle axis).
 pub mod body;
+#[cfg(test)]
+mod bore_tests;
 pub mod chucking;
 #[cfg(test)]
 mod chucking_tests;

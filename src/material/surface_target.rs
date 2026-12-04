@@ -160,7 +160,12 @@ impl PreparedSurfaceTarget {
         cancel: &impl CancelSignal,
     ) -> Result<(Report, SweepProofReport), String> {
         let (report, decided) = check_material(self, heights, context, Some(proof), cancel)?;
-        Ok((report, proof.report(decided)))
+        let mut account = proof.report(decided);
+        account.gouge_moves = report
+            .deepest_gouge
+            .as_ref()
+            .and_then(|g| proof.moves_reaching(g.cell_index as usize, g.actual_height_mm[1]));
+        Ok((report, account))
     }
 }
 impl MaterialGeometry for PreparedSurfaceTarget {

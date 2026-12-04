@@ -87,6 +87,9 @@ pub struct Session {
     /// taken to command every axis.
     axis_letters: Option<[u8; 3]>,
     parentheses_comments: bool,
+    /// A canned-cycle block's event and the work axes it names, until the
+    /// first move it runs (see `Session::chunk`).
+    cycle_axes: Option<(usize, [bool; 3])>,
     report: Report,
     failed: bool,
     finished: bool,
@@ -297,6 +300,7 @@ impl Session {
             exact: model.initial_axes_mm.map(Some),
             axis_letters,
             parentheses_comments,
+            cycle_axes: None,
             active: model.initial_tool.clone(),
             prepared,
             replay,
@@ -886,6 +890,7 @@ impl Session {
     ) -> Result<(), String> {
         if !(self.failed || self.finished) {
             self.exact = [None; 3];
+            self.cycle_axes = None;
         }
         self.dispatch(event, event_index, [true; 3], cancel)
     }
@@ -1004,6 +1009,17 @@ impl Session {
     /// axis. A block between records, or a record without a decoded move,
     /// commands the axes it names at the decoded position, which is then
     /// held to travel with the interval on them.
+    ///
+    /// A canned-cycle block (`Checked::opens_cycle`: G81-G89 with the
+    /// hole's X Y in its words) moves no axis itself: the controller runs
+    /// the cycle's moves from where the machine stands, first to the hole
+    /// at the initial level (LinuxCNC G-code reference, canned cycles
+    /// G81-G89, "Preliminary and In-Between Motion"; `holes::canned_moves`).
+    /// The axes its words name are those its first move commands, as a
+    /// move's own block commands its axes: the move starts where the
+    /// machine is (exactly, on an axis no block has commanded yet) and
+    /// carries the interval on them from there (#496). A cycle with no move
+    /// of its own commands them at the decoded position.
     pub fn chunk(
         &mut self,
         lines: &[crate::post::Line],
@@ -1020,8 +1036,16 @@ impl Session {
                 ..Default::default()
             };
             let [start, end] = check.line_interval;
+            // A cycle block's axes reach only its first move.
+            let cycle_axes = match self.cycle_axes.take() {
+                Some((cycle, axes)) if check.cycle_event_index == Some(cycle) => Some(axes),
+                pending => {
+                    self.flush_cycle(pending, cancel)?;
+                    None
+                }
+            };
             let (before, all) = if check.cycle_event_index.is_some() || end < start {
-                ([false; 3], [false; 3])
+                ([false; 3], cycle_axes.unwrap_or([false; 3]))
             } else {
                 while next < lines.len() && lines[next].number < start {
                     let words = self.line_words(&lines[next]);
@@ -1065,6 +1089,9 @@ impl Session {
                         cancel,
                     )?
                 }
+                None if check.opens_cycle => {
+                    self.cycle_axes = Some((check.event_index, all));
+                }
                 None => self.commanded(all, true, &at, cancel)?,
             }
         }
@@ -1078,6 +1105,22 @@ impl Session {
             next += 1;
         }
         Ok(())
+    }
+    /// A canned-cycle block whose moves never came: its axes are commanded
+    /// at the decoded position, as any block without a move.
+    fn flush_cycle(
+        &mut self,
+        pending: Option<(usize, [bool; 3])>,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        let Some((cycle, axes)) = pending else {
+            return Ok(());
+        };
+        let at = Attribution {
+            event: Some(cycle),
+            ..Default::default()
+        };
+        self.commanded(axes, true, &at, cancel)
     }
     /// `commanded`: the work axes the event's posted blocks may command
     /// (for a move, besides those it changes).
@@ -1434,6 +1477,8 @@ impl Session {
         if expected_motions != self.report.decoded_motions {
             return Err("machine check did not cover every decoded posted motion".into());
         }
+        let pending = self.cycle_axes.take();
+        self.flush_cycle(pending, cancel)?;
         let route = self.prepared.model.program_end_route_mm.clone();
         self.waypoints(
             &route,

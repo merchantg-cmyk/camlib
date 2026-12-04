@@ -158,6 +158,25 @@ fn hole_limits(op: Operation, tool: &ToolAssembly) -> Result<Operation, String> 
         other => other,
     })
 }
+/// A refusal of the operation `id`, naming it (#480): a run of several
+/// operations stops at one of them, and a refusal of its own values
+/// ("invalid pocket parameters: ...") does not say which. One that already
+/// names it ("operation {id} ...", "slot {id}: ...") is kept as it is.
+fn named_refusal(id: &str, refusal: String) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let names = refusal.match_indices(id).any(|(at, _)| {
+        let before = &refusal[..at];
+        let after = &refusal[at + id.len()..];
+        let starts = !before.chars().next_back().is_some_and(word);
+        let ends = !after.chars().next().is_some_and(word);
+        starts && ends && (after.starts_with(':') || before.ends_with("operation "))
+    });
+    if names {
+        refusal
+    } else {
+        format!("operation {id}: {refusal}")
+    }
+}
 /// A probe never cuts: only probing operations use it.
 fn probe_only_probes(op: &Operation, tool: &ToolAssembly) -> Result<(), String> {
     if tool.cutter.shape.indexable().is_some()
@@ -223,6 +242,19 @@ impl OperationPlan {
                     p, tool, stock, initial, first_id, cancel,
                 )?,
             ))),
+            // An R plane over lower, cleared floors is proven on the stock
+            // (#496); the hole limits are checked first, as in `prepare`.
+            Operation::Drilling(p) => match hole_limits(Operation::Drilling(p), tool)? {
+                Operation::Drilling(p) => Ok(Self::Drilling(Box::new(
+                    DrillingPlan::prepare_with_stock(p, tool, stock, initial, first_id, cancel)?,
+                ))),
+                _ => Err("hole limits changed the operation kind".into()),
+            },
+            // A chamfer on a lower, cleared floor is held to the stock its
+            // shank meets, move by move (#496).
+            Operation::Chamfer(p) => Ok(Self::Chamfer(Box::new(ChamferPlan::prepare_with_stock(
+                p, tool, stock, initial, first_id, cancel,
+            )?))),
             other => Self::prepare(other, tool, stock.spec(), initial, first_id, cancel),
         }
     }
@@ -250,7 +282,16 @@ impl OperationPlan {
             d.preparation = None;
         }
         let lifts = manifest.lifts(&op);
-        let mut plan = Self::prepare_with_stock(op, tool, stock, initial, first_id, cancel)?;
+        let id = op.id().to_string();
+        let mut plan = Self::prepare_with_stock(op, tool, stock, initial, first_id, cancel)
+            .map_err(|refusal| {
+                // A cancelled plan is no refusal of the operation.
+                if cancel.is_cancelled() {
+                    refusal
+                } else {
+                    named_refusal(&id, refusal)
+                }
+            })?;
         if let Self::Drilling(d) = &mut plan {
             d.set_preparation_report(report);
         }
@@ -549,6 +590,41 @@ impl OperationPlan {
             Self::ThermalMark(p) => p.finish_report(cancel),
             Self::Probe(p) => p.finish_report(cancel),
             Self::SuppliedToolpath(p) => p.finish_report(cancel),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::named_refusal;
+
+    #[test]
+    fn a_refusal_names_its_operation_once() {
+        // #480: a refusal of the operation's own values did not say which
+        // operation of the run it was.
+        assert_eq!(
+            named_refusal(
+                "plate_rough",
+                "invalid pocket parameters: stepdown_mm 60 exceeds the cutting length 19.05".into()
+            ),
+            "operation plate_rough: invalid pocket parameters: stepdown_mm 60 exceeds the cutting length 19.05"
+        );
+        // The operation's id as part of another word names nothing.
+        assert_eq!(
+            named_refusal("pocket", "invalid pocket parameters: stepover".into()),
+            "operation pocket: invalid pocket parameters: stepover"
+        );
+        assert_eq!(
+            named_refusal("p1", "tool p10: too long".into()),
+            "operation p1: tool p10: too long"
+        );
+        // Already named: kept word for word.
+        for said in [
+            "operation p1: indexable milling supports Facing",
+            "operation p1 cannot start after its tool change (start Z 1 is below clearance_z_mm 5)",
+            "slot p1: the slot reaches into an avoid area or out of the containment",
+        ] {
+            assert_eq!(named_refusal("p1", said.into()), said);
         }
     }
 }

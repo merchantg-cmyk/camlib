@@ -1340,7 +1340,21 @@ impl StreamProducer {
     /// (#374: the cause is the tool change, not the operation's parameters).
     pub fn explain_tool_change(&self, operation: &str, error: String) -> String {
         let Some(note) = &self.change_note else {
-            return error;
+            // Nothing has moved yet: the operation starts where the run
+            // starts (#496: a work zero so high that the tool's tip, at the
+            // top of the machine's Z travel, is below the clearance height
+            // was reported only as "start Z 5 is below clearance_z_mm 30").
+            return match error.find("start Z ") {
+                Some(at)
+                    if self.state.sequence == 0 && error.contains("is below clearance_z_mm") =>
+                {
+                    format!(
+                        "operation {operation} cannot start where the run starts ({}): the tool's tip starts there (the setup's initial position, or the tool-change pose that placed the tool), and an operation starts at or above its clearance height. Start the setup higher; where that is already the top of the machine's Z travel, set the work zero lower or use a shorter tool; or lower clearance_z_mm",
+                        &error[at..]
+                    )
+                }
+                _ => error,
+            };
         };
         match error.find("start Z ") {
             Some(at) if error.contains("is below clearance_z_mm") => format!(

@@ -260,9 +260,10 @@ impl FacingPlan {
                 ),
                 (
                     op.floor_z_mm >= spec.min_mm[2] && op.floor_z_mm < spec.max_mm[2],
-                    format!(
-                        "floor_z_mm {} must be within the stock Z range {}..{}",
-                        op.floor_z_mm, spec.min_mm[2], spec.max_mm[2]
+                    crate::heights::floor_outside_stock(
+                        op.floor_z_mm,
+                        spec.min_mm[2],
+                        spec.max_mm[2],
                     ),
                 ),
                 (

@@ -134,7 +134,7 @@ pub(crate) fn stroke_length(s: &Stroke) -> f64 {
 /// The nearest point of a stroke to p, as (distance, stroke parameter). A
 /// point within `eps` of an arc's center is equally near the whole arc: its
 /// middle is taken.
-fn stroke_nearest(s: &Stroke, p: crate::Point, eps: f64) -> (f64, f64) {
+pub(crate) fn stroke_nearest(s: &Stroke, p: crate::Point, eps: f64) -> (f64, f64) {
     use std::f64::consts::TAU;
     let t = match s.arc {
         None => {
@@ -948,6 +948,110 @@ fn single(source: &PlanarRegion, component: Component) -> PlanarRegion {
         components: vec![component],
     }
 }
+/// Which selected boundary an offset by `distance` loses, merges or splits
+/// (#489): named, with the width it needs. A hole is lost when it is nowhere
+/// wider than twice the offset, two parts merge when they are closer than
+/// that, and a boundary splits at a neck narrower than that.
+fn lost_topology(
+    source: &PlanarRegion,
+    offset: &PlanarRegion,
+    distance: f64,
+    selection: Boundaries,
+    options: ConstructionOptions,
+) -> String {
+    let width = 2. * distance;
+    let inside = |c: Component, p: [f64; 3]| {
+        single(source, c)
+            .prepare(options)
+            .and_then(|r| r.query([p[0], p[1]]))
+            .is_ok_and(|q| matches!(q.verdict, Verdict::Allowed))
+    };
+    let mut found = vec![];
+    if selection != Boundaries::Outer {
+        // Each offset hole belongs to the innermost source hole round it.
+        let holes: Vec<(usize, usize, f64, crate::planar::PreparedRegion)> = source
+            .components
+            .iter()
+            .enumerate()
+            .flat_map(|(i, c)| c.holes.iter().enumerate().map(move |(j, h)| (i, j, h)))
+            .filter_map(|(i, j, h)| {
+                let r = single(
+                    source,
+                    Component {
+                        outer: h.clone(),
+                        holes: vec![],
+                    },
+                )
+                .prepare(options)
+                .ok()?;
+                Some((i, j, r.summary().area_mm2, r))
+            })
+            .collect();
+        let mut kept = vec![0usize; holes.len()];
+        for h in offset.components.iter().flat_map(|o| &o.holes) {
+            let p = h.vertices[0];
+            if let Some(k) = (0..holes.len())
+                .filter(|&k| {
+                    holes[k]
+                        .3
+                        .query([p[0], p[1]])
+                        .is_ok_and(|q| matches!(q.verdict, Verdict::Allowed))
+                })
+                .min_by(|&a, &b| holes[a].2.total_cmp(&holes[b].2))
+            {
+                kept[k] += 1;
+            }
+        }
+        for (k, (i, j, _, _)) in holes.iter().enumerate() {
+            match kept[k] {
+                0 => found.push(format!(
+                    "part {i} hole {j} is lost: it is nowhere wider than {width:.3} mm"
+                )),
+                1 => {}
+                n => found.push(format!(
+                    "part {i} hole {j} splits in {n}: it narrows below {width:.3} mm"
+                )),
+            }
+        }
+    }
+    if selection != Boundaries::Holes {
+        for o in &offset.components {
+            let parts: Vec<String> = source
+                .components
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| inside(o.clone(), c.outer.vertices[0]))
+                .map(|(i, _)| i.to_string())
+                .collect();
+            if parts.len() > 1 {
+                found.push(format!(
+                    "parts {} are closer together than {width:.3} mm",
+                    parts.join(" and ")
+                ));
+            }
+        }
+        for (i, c) in source.components.iter().enumerate() {
+            let pieces = offset
+                .components
+                .iter()
+                .filter(|o| inside(c.clone(), o.outer.vertices[0]))
+                .count();
+            if pieces > 1 {
+                found.push(format!(
+                    "part {i} splits in {pieces}: it narrows below {width:.3} mm"
+                ));
+            }
+        }
+    }
+    let what = if found.is_empty() {
+        "a selected boundary is lost, merged or split".to_string()
+    } else {
+        found.join("; ")
+    };
+    format!(
+        "profile offset by {distance:.3} mm loses/splits selected topology ({what}); cutter cannot reach selected boundaries: widen the feature or move the parts at least {width:.3} mm apart in the drawing (twice the offset: the cutter or kerf width with its margins), or use a smaller cutter or kerf"
+    )
+}
 pub(crate) fn offset_profiles(
     source: &PreparedRegion,
     distance: f64,
@@ -965,7 +1069,13 @@ pub(crate) fn offset_profiles(
         || (selection != Boundaries::Outer
             && count_holes(definition) != count_holes(center.definition()))
     {
-        return Err("profile offset loses/splits selected topology; cutter cannot reach selected boundaries".into());
+        return Err(lost_topology(
+            definition,
+            center.definition(),
+            distance,
+            selection,
+            options,
+        ));
     }
     let mut originals = Vec::new();
     if selection != Boundaries::Outer {

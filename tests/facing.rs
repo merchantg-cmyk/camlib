@@ -683,3 +683,34 @@ fn facing_round_a_containment_inside_the_stock_is_refused_not_plunged() {
     let error = run_limited(op, &m).unwrap_err();
     assert!(error.contains("no entry from outside the stock"), "{error}");
 }
+
+
+#[test]
+fn a_facing_floor_at_the_stock_top_says_there_is_nothing_to_face() {
+    // #496: the part touches the stock's top, so a facing to that top has
+    // nothing to remove. It was refused as "floor_z_mm 10 must be within the
+    // stock Z range 0..10", which 10 is.
+    let m = fixture();
+    let spec = m.stock.height().unwrap().clone();
+    let (bottom, top) = (spec.min_mm[2], spec.max_mm[2]);
+    let refuse = |floor: f64| {
+        let mut op = operation();
+        op.floor_z_mm = floor;
+        FacingPlan::prepare(op, &m.tools[0], &spec, m.initial_position_mm, 1, &AtomicBool::new(false))
+            .err()
+            .unwrap()
+    };
+    let error = refuse(top);
+    assert!(
+        error.contains(&format!(
+            "floor_z_mm {top} is not below the stock top {top}: there is no stock above it for this operation to remove; lower floor_z_mm, or leave the operation out"
+        )),
+        "{error}"
+    );
+    assert!(!error.contains("must be within"), "{error}");
+    let error = refuse(bottom - 1.);
+    assert!(
+        error.contains(&format!("floor_z_mm {} is below the stock bottom {bottom}; raise floor_z_mm", bottom - 1.)),
+        "{error}"
+    );
+}

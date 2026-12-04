@@ -596,11 +596,26 @@ fn no_pocket_strategy_plans_nothing_in_a_slot_the_cutter_fits() {
         for part in [
             &format!("{name}: the cutter fits nowhere in the region"),
             "a tool centre needs 2 mm to every wall (cutter radius 2 mm + radial allowance 0 mm)",
-            "no part of the region is 4 mm wide",
+            "no part of the region is more than 4 mm wide",
             "Use a smaller cutter",
         ] {
             assert!(error.contains(part), "{part:?} not in: {error}");
         }
+    }
+    // #496: a slot exactly the cutter's 4 mm wide. The tool centres have
+    // only its centre line, no area: refused, and the refusal says what
+    // cuts it (one pass along the centre line, with Trace).
+    let mut op = adaptive(&m).pocket;
+    set_region(&mut op, rectangle(slot_rect(4.)));
+    let seen = run(&m, Operation::Pocket(op));
+    let error = seen.error.expect("exact-width slot");
+    assert!(seen.motions.is_empty());
+    for part in [
+        "pocket adaptive: the cutter fits nowhere in the region",
+        "no part of the region is more than 4 mm wide, so the tool centres have no area to clear",
+        "A slot exactly 4 mm wide is one pass along its centre line: cut it with Trace along that line",
+    ] {
+        assert!(error.contains(part), "{part:?} not in: {error}");
     }
 }
 

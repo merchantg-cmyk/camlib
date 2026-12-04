@@ -457,6 +457,12 @@ pub struct DrillingPlan {
     peck: usize,
     peck_size: f64,
     peck_depths: Option<Vec<f64>>,
+    /// Where explicit pecks are measured from: the stock top, or the R
+    /// plane over lower, cleared floors (`prepare_with_stock`).
+    origin: f64,
+    /// With the R plane over cleared floors: each feed move's depth is
+    /// checked against the committed stock (`reach::MoveDepth`).
+    move_depth: Option<crate::reach::MoveDepth>,
     last_depth: f64,
     report: DrillingReport,
     events: Vec<Event>,
@@ -468,10 +474,54 @@ impl DrillingPlan {
     pub fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.events)
     }
+    /// Plans against the stock box alone: the R plane must be above the
+    /// stock top (`prepare_with_stock` also accepts one over lower, cleared
+    /// floors).
     pub fn prepare(
+        op: DrillingOperation,
+        assembly: &ToolAssembly,
+        spec: &StockSpec,
+        initial: Vec3,
+        first_id: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        Self::prepare_over(op, assembly, spec, None, initial, first_id, cancel)
+    }
+    /// Plans against the stock the drill meets (#496): an R plane
+    /// (`retract_z_mm`) at or below the original stock top is accepted when
+    /// the remaining stock under every hole's drill footprint is below it,
+    /// as when the holes sit on floors already cleared beside a taller rib.
+    /// The R plane is where the controller's rapid down from the initial
+    /// level stops and feeding starts (LinuxCNC G-code reference, canned
+    /// cycles G81-G89, "Preliminary and In-Between Motion"; the same moves as
+    /// `canned_moves`), so it must be above the material where the drill
+    /// comes down, not above material elsewhere.
+    /// Stock only loses material, so a top proven before the first hole
+    /// holds for every hole. Pecks are then measured from the R plane, as
+    /// the canned cycles measure them.
+    pub fn prepare_with_stock(
+        op: DrillingOperation,
+        assembly: &ToolAssembly,
+        stock: &Stock,
+        initial: Vec3,
+        first_id: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        Self::prepare_over(
+            op,
+            assembly,
+            stock.spec(),
+            Some(stock),
+            initial,
+            first_id,
+            cancel,
+        )
+    }
+    fn prepare_over(
         mut op: DrillingOperation,
         assembly: &ToolAssembly,
         spec: &StockSpec,
+        stock: Option<&Stock>,
         initial: Vec3,
         first_id: u64,
         cancel: &impl CancelSignal,
@@ -492,9 +542,37 @@ impl DrillingPlan {
             } else {
                 0.
             };
-        let peck = op.peck_mm.unwrap_or(spec.max_mm[2] - target);
         let plane = op.retract_z_mm.unwrap_or(spec.max_mm[2] + 1.);
         let guard = 16. * op.tolerance_mm;
+        // An R plane at or below the original stock top, with the stock the
+        // drill meets (`prepare_with_stock`): the highest remaining stock
+        // under any hole's drill footprint (whole cells, an overestimate),
+        // and that hole.
+        let cleared = match stock {
+            Some(stock) if plane.is_finite() && plane <= spec.max_mm[2] + guard => {
+                let mut highest = (0, f64::NEG_INFINITY);
+                for (i, c) in op.centers_mm.iter().enumerate() {
+                    if i % 256 == 0 && cancel.is_cancelled() {
+                        return Err("hole planning cancelled".into());
+                    }
+                    let top = stock.top_under_disk(*c, radius + guard);
+                    if top > highest.1 {
+                        highest = (i, top);
+                    }
+                }
+                Some(highest)
+            }
+            _ => None,
+        };
+        // Where pecks and the flute length are measured from: the stock top,
+        // or the R plane when it is over lower, cleared floors (the material
+        // under the holes is then below it).
+        let origin = if cleared.is_some() {
+            plane
+        } else {
+            spec.max_mm[2]
+        };
+        let peck = op.peck_mm.unwrap_or(origin - target);
         if op.peck_schedule.is_some() && (op.peck_mm.is_some() || op.canned_cycle) {
             return Err("peck_schedule needs explicit drilling: omit peck_mm and set canned_cycle=false; a varying schedule cannot be represented as fixed Q".into());
         }
@@ -553,19 +631,39 @@ impl DrillingPlan {
                     ),
                 ),
                 (
-                    spec.max_mm[2] - target <= def.cutting_length_mm - guard,
-                    crate::reach::ReachRefusal::cutting_length(&op.id, &op.tool, spec.max_mm[2], target, def.cutting_length_mm).error(format_args!(
-                        "hole depth {} below the stock top exceeds the cutting length {}",
-                        spec.max_mm[2] - target,
+                    origin - target <= def.cutting_length_mm - guard,
+                    crate::reach::ReachRefusal::cutting_length(&op.id, &op.tool, origin, target, def.cutting_length_mm).error(format_args!(
+                        "hole depth {} below the {} exceeds the cutting length {}",
+                        origin - target,
+                        if cleared.is_some() { "R plane" } else { "stock top" },
                         def.cutting_length_mm
                     )),
                 ),
                 (peck > guard, format!("peck_mm {peck} must be positive")),
+                match cleared {
+                    None => (
+                        plane > spec.max_mm[2] + guard && plane <= op.clearance_z_mm,
+                        format!(
+                            "retract_z_mm (R plane) {plane} must be above the stock top {} and not above clearance_z_mm {}",
+                            spec.max_mm[2], op.clearance_z_mm
+                        ),
+                    ),
+                    Some((hole, top)) => (
+                        top < plane - guard && plane <= op.clearance_z_mm,
+                        format!(
+                            "retract_z_mm (R plane) {plane} must be above the remaining stock under every hole and not above clearance_z_mm {}: hole {hole} at {} has stock up to Z{top} within the drill's radius {radius}; raise retract_z_mm above Z{top}, or clear that stock first",
+                            op.clearance_z_mm,
+                            op.centers_mm
+                                .get(hole)
+                                .map_or(String::new(), |c| format!("({}, {})", c[0], c[1]))
+                        ),
+                    ),
+                },
                 (
-                    plane > spec.max_mm[2] + guard && plane <= op.clearance_z_mm,
+                    cleared.is_none() || target < plane - guard,
                     format!(
-                        "retract_z_mm (R plane) {plane} must be above the stock top {} and not above clearance_z_mm {}",
-                        spec.max_mm[2], op.clearance_z_mm
+                        "depth_z_mm {} (tool tip Z{target}) must be below retract_z_mm (R plane) {plane}",
+                        op.depth_z_mm
                     ),
                 ),
                 (
@@ -625,12 +723,11 @@ impl DrillingPlan {
         let peck_depths = op
             .peck_schedule
             .as_ref()
-            .map(|s| s.depths(spec.max_mm[2], target, core.tol, cancel))
+            .map(|s| s.depths(origin, target, core.tol, cancel))
             .transpose()?;
-        let pecks = peck_depths.as_ref().map_or_else(
-            || ((spec.max_mm[2] - target) / peck).ceil() as usize,
-            Vec::len,
-        );
+        let pecks = peck_depths
+            .as_ref()
+            .map_or_else(|| ((origin - target) / peck).ceil() as usize, Vec::len);
         if pecks == 0 {
             return Err("drilling needs at least one peck".into());
         }
@@ -646,7 +743,7 @@ impl DrillingPlan {
             tip_target_z_mm: target,
             full_diameter_z_mm: target + point_height,
             point_height_mm: point_height,
-            full_diameter_reached: target + point_height <= spec.max_mm[2],
+            full_diameter_reached: target + point_height <= origin,
             breakthrough_mm: (spec.min_mm[2] - target).max(0.),
             pecks_per_hole: pecks,
             peck_mode: op.peck_mode,
@@ -664,6 +761,9 @@ impl DrillingPlan {
                 "fed same-axis reentry; XY rapids only at clearance; nominal wall tangency is not a strict clearance certificate"
             },
         };
+        let move_depth = cleared
+            .map(|_| crate::reach::MoveDepth::new(&op.id, assembly, op.tolerance_mm))
+            .transpose()?;
         let canned = op.canned_cycle;
         let mut plan = Self {
             core,
@@ -673,7 +773,9 @@ impl DrillingPlan {
             peck: 0,
             peck_size: peck,
             peck_depths,
-            last_depth: spec.max_mm[2],
+            origin,
+            move_depth,
+            last_depth: origin,
             events: vec![],
             queue: Default::default(),
             report,
@@ -890,9 +992,24 @@ impl DrillingPlan {
         stock: &Stock,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Motion>, String> {
-        if self.op.canned_cycle {
-            return self.next_canned(stock, cancel);
+        let motion = if self.op.canned_cycle {
+            self.next_canned(stock, cancel)?
+        } else {
+            self.next_explicit(stock, cancel)?
+        };
+        if let (Some(motion), Some(depth)) = (&motion, &self.move_depth) {
+            // Below the original stock top (an R plane over cleared floors):
+            // the parts above the flutes stay above the committed stock
+            // under them on every feed move (#161's per-move rule).
+            depth.check(motion, stock, cancel)?;
         }
+        Ok(motion)
+    }
+    fn next_explicit(
+        &mut self,
+        stock: &Stock,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<Motion>, String> {
         loop {
             self.core.check(stock, cancel)?;
             if self.phase == DrillPhase::Done {
@@ -900,7 +1017,7 @@ impl DrillingPlan {
                 return Ok(None);
             }
             let c = self.core.centers[self.hole];
-            let top = self.core.spec.max_mm[2];
+            let top = self.origin;
             let (end, kind, feed, next) = match self.phase {
                 DrillPhase::Lift => (
                     [

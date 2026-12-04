@@ -39,6 +39,12 @@ pub struct Checked {
     /// that cycle (whose lines carry it); this event writes no lines itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cycle_event_index: Option<usize>,
+    /// This event is a canned-cycle block whose moves follow it, as the
+    /// records whose `cycle_event_index` is this event: the axes its block
+    /// names are commanded by those moves, from where the machine stands
+    /// when the first of them starts (`machine::Session::chunk`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opens_cycle: bool,
 }
 #[derive(Debug, Serialize)]
 pub struct Chunk {

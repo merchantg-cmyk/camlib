@@ -112,6 +112,15 @@ Key settings:
   `compensation_amount_word` carries the amount.
 - **`decimals`**: output precision. 3 mm / 4 inch is what FANUC/Haas-class
   controls accept. LinuxCNC and GRBL accept more.
+- **`thread_lead_decimals`**: the decimals of the thread lead word (G32/G33
+  `F` or `K`) where the control reads the lead finer than its axis words;
+  None (default) writes it at `decimals`. FANUC lathes at increment system
+  IS-B read the G32 lead to 4 decimals of a millimetre and 6 of an inch
+  ("Metric input 0.0001 to 500.0000 mm, Inch input 0.000001 to 9.999999
+  inch", FANUC Series 0i-MODEL F for Lathe System Operator's Manual,
+  B-64604EN-1/01, 3.2, Table 3.2 (a), p. 25), so a 1/2-13 UNC lead (1/13
+  inch) is `F0.076923`; the FANUC lathe example post declares them for 3
+  decimal millimetre and 4 decimal inch output. Between `decimals` and 9.
 - **Curves**: `arcs`, `helices`, `planes` and `max_sweep_rad` declare which
   G2/G3 moves the controller takes.
 - `dialect`: the G/M codes. `GCodeDialect.linuxcnc()` is LinuxCNC 2.9; the
@@ -137,6 +146,25 @@ Key settings:
   `face: the programmed feed, the feed per revolution 250 mm/rev at 2500 rpm
   (the highest along the move), 625000 mm/min, is above the machine's
   maximum feed 10000 mm/min (Machine.max_feed_mm_min) (move 3, event 7)`.
+- **Path and axis feed limits**: `max_feed_mm_min` is the limit on the feed
+  along the path, the controller's coordinated-move limit (LinuxCNC: `[TRAJ]
+  MAX_LINEAR_VELOCITY`, "the maximum velocity for any axis or coordinated
+  move", INI configuration). `max_axis_feed_mm_min` holds each axis to its own
+  limit (LinuxCNC: `[AXIS_<letter>] MAX_VELOCITY`): a move's speed along X, Y
+  and Z is checked against X's, Y's and Z's, and a move over one is a
+  violation. A machine whose axes have different rates (a mill whose Z is
+  slower than X and Y, say) declares them there; declaring the slowest axis's
+  rate as `max_feed_mm_min` instead would hold an XY move to the Z axis's limit
+  (#496). A move over an axis's limit is refused naming the operation, the
+  kind of move, the axis's feed and its limit, and the feed to lower and
+  below what (the programmed feed at which that axis reaches its limit;
+  a feed exactly on it is refused too, #518), for example `face: a plunge or
+  ramp (move 3) feeds Z at 2600 mm/min, faster than the machine's Z axis
+  allows (at most 2286 mm/min, Machine.max_axis_feed_mm_min): lower its
+  plunge or ramp feed (plunge_mm_min, or the entry's own feed) below 2286
+  mm/min`. When the posted words make a move faster than planned (a feed or
+  coordinates rounded to the output's decimals), the refusal says so and
+  that writing more decimals is the other fix.
 - **Dynamics**: `max_normal_accel_mm_s2` and `max_axis_feed_mm_min` report curve
   feeds the machine cannot reach. `motion_policy=MotionPolicy(
   tangential_accel_mm_s2, rapid_feed_mm_min, junction_mode="exact_stop" or
@@ -193,8 +221,8 @@ Key settings:
 | `x_diameter` | Lathes: X words are diameters (arc I stays a radius). LinuxCNC lathes: declare `lathe_radius_mode="G8"` or `lathe_diameter_mode="G7"` to write the mode in the header |
 | `css_on`, `css_limit`, `css_limit_word` | Constant surface speed (`SurfaceSpeed` events): `G96 S<m/min>` (ft/min in inch output) with M3/M4, its rpm limit either in the same block (`css_limit_word="D"`: LinuxCNC `G96 D<max> S<speed>`) or as `G50 S<max>` in the block before (`css_limit="G50"`: FANUC, Centroid); exactly one of the two. A `Spindle` after it writes the rpm mode (G97) first |
 | `compensation_register` | False for lathes: G41/G42 written without a register word (the T offset holds the nose radius and tip direction) |
-| `feed_per_rev` | Feed per revolution (`FeedPerRev` events): `G95 F<mm/rev>` (Centroid/FANUC lathes `G99`, with `feed_per_minute="G98"` and `cycle_return_initial=None`), back to `G94` at 0. The written F must keep the feed within `feed_tolerance_mm_min` at `max_spindle_rpm`, otherwise the post refuses and names the nearest feed the control writes (e.g. a metric feed in inch output: 0.15 mm is `F0.0059`, 0.14986 mm). A thread lead (`thread_synchronized`) is held the same way at the thread's spindle speed (#469) |
-| `beam_s_max`, `beam_effect` | Plasma/laser: S at full power and the spindle code that fires the beam (`spindle_cw` M3, `spindle_ccw` M4); M5 turns it off. None refuses beam tools |
+| `feed_per_rev` | Feed per revolution (`FeedPerRev` events): `G95 F<mm/rev>` (Centroid/FANUC lathes `G99`, with `feed_per_minute="G98"` and `cycle_return_initial=None`), back to `G94` at 0. The written F must keep the feed within `feed_tolerance_mm_min` at `max_spindle_rpm`, otherwise the post refuses and names the nearest feed the control writes (e.g. a metric feed in inch output: 0.15 mm is `F0.0059`, 0.14986 mm). A thread lead (`thread_synchronized`) is held the same way at the thread's spindle speed (#469), written at `Machine.thread_lead_decimals` where declared: a lead the word cannot hold is refused, never rounded to another thread (#493) |
+| `beam_s_max`, `beam_effect` | Plasma/laser: S at full power and the spindle code that fires the beam (`spindle_cw` M3, `spindle_ccw` M4); M5 turns it off. None refuses beam tools. Under `spindle_ccw` (GRBL dynamic laser power) the beam is off while the machine stands still, so the default post refuses a dwell with the beam fired (a pierce delay) and the decoder refuses to read one; the GRBL example post writes it at constant power instead |
 | `beam_mark` | How the machine marks with its beam ([`ThermalMark`](operations.md#plasma-and-laser-marking-thermalmark), `BeamMark` events), declared by its owner. `None` (default): a marking program is refused. `"power"`: the beam word at the marking power (a laser; GRBL v1.1 laser mode scales the laser power with S). `"mode"`: the controller has a marking process; its codes are declared with `with_commands(mark_mode="M..", cut_mode="M..")` and written with the beam off before the program's first marking beam, before its first cutting beam, and at every change. camlib knows no such code. See [Beam marking](#beam-marking) |
 | `height_control_word` | Word after the `height_control_on`/`off` codes (e.g. `P2` for QtPlasmaC `M63 P2`/`M62 P2`) |
 | `probing` | Probing back end: `None` (probing cycles are refused), `"g38"` (LinuxCNC G38.x) or `"inspection_plus"` (Renishaw Inspection Plus macros); see [Probing](#probing) |
@@ -477,7 +505,9 @@ with the time in seconds in `dwell_word` (P), rounded up to
 `dwell_resolution_s` and checked against `dwell_max_s`. `dwell_max_s` has no
 default (`None`): when unset, `on_dwell` and canned-cycle dwells refuse by
 name (`<op>: dwell <seconds> s cannot be written: the dialect declares no dwell
-range (GCodeDialect.dwell_max_s)`), and when set, a dwell outside
+range (GCodeDialect.dwell_max_s); declare the controller's longest dwell, from
+its manual, as GCodeDialect.dwell_max_s (camlib assumes none for any
+controller)`), and when set, a dwell outside
 `dwell_resolution_s..dwell_max_s` is refused naming the value, range and
 `GCodeDialect.dwell_max_s`.
 
@@ -538,7 +568,7 @@ them against your machine before use:
 | File | Controller | Notes |
 | --- | --- | --- |
 | `GCodeDialect.linuxcnc()` | LinuxCNC 2.9 | `GCodeDialect.linuxcnc(beam_s_max=...)` writes a beam as `M3 S`/`M5`; `probing="g38"` writes probing cycles |
-| `grbl_post.py` | GRBL 1.1h | Lines only (arcs as checked segments), one preloaded tool, checked with GRBL's own binary32 arithmetic; vertical moves are written with Z only. `define_machine(..., beam_s_max=1000)` (= `$30`) writes a laser as `M4 S` (laser mode `$32=1`); with `beam_mark="power"` it also marks, as `M4 S<marking power>`. `grbl_linear.py` is a complete example |
+| `grbl_post.py` | GRBL 1.1h | Lines only (arcs as checked segments), one preloaded tool, checked with GRBL's own binary32 arithmetic; vertical moves are written with Z only. `define_machine(..., beam_s_max=1000)` (= `$30`) writes a laser as `M4 S` (laser mode `$32=1`); with `beam_mark="power"` it also marks, as `M4 S<marking power>`. A pierce delay is written with the beam on: `G1 M3` (with `F` at the declared maximum feed until the program has stated a feed; no move is made at it), `G4 P<s>`, `M4`, since under M4 the laser is off while the machine stands still and is on only in G1/G2/G3 (Grbl v1.1 Laser Mode); the decoder checks the beam is on at every dwell. `grbl_linear.py` is a complete example |
 | `carvera_post.py` | Makera Carvera (metric milling) | Python and Rust named pair; [setup and retract premises](carvera-post.md) |
 | `haas_ngc_post.py` | Haas NGC (2020 manual) | [setup notes](haas-ngc-post.md) |
 | `fanuc_0imb_post.py` | FANUC 0i-MB | [setup notes](fanuc-0imb-post.md); `inspection_plus_fast_feed_mm_min=` posts probing as Renishaw Inspection Plus macros |

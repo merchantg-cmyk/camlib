@@ -7,6 +7,7 @@ from dataclasses import replace
 import importlib.util
 import json
 import math
+import re
 from pathlib import Path
 import subprocess
 import unittest
@@ -782,6 +783,35 @@ class RustPostEventsTest(unittest.TestCase):
         self.assertEqual(py_chunks[0].data["lowering_policy"]["chord_tolerance_mm"], 0.0005)
         self.assertEqual(rs["chunks"][0]["lowering_policy"]["chord_tolerance_mm"], 0.0005)
         self.assertEqual(rs["arc_output"]["lines_precision"], 1)
+
+    def test_a_thread_lead_at_its_own_decimals_posts_the_same_in_both_posts(self):
+        """#493: a 1/2-13 UNC pass (lead 1/13 inch) in inch output, the axis
+        words at 4 decimals and the lead word at Machine.thread_lead_decimals
+        (6, as FANUC lathes read a G32 lead at IS-B)."""
+        program, machine = lathe_regroup()
+        lead = 25.4 / 13
+        events = list(program.events[:-3]) + [
+            Motion(5, "thread", "t2", Line((20, 0, 5), (20, 0, 3)), None, "rapid"),
+            Motion(6, "thread", "t2", Line((20, 0, 3), (20, 0, -10)), lead * 600, "thread"),
+            Motion(7, "thread", "t2", Line((20, 0, -10), (25, 0, -10)), None, "rapid"),
+            Motion(8, "thread", "t2", Line((25, 0, -10), (25, 0, 5)), None, "rapid"),
+            Motion(9, "thread", "t2", Line((25, 0, 5), (20, 0, 5)), None, "rapid"),
+            program.events[-1],
+        ]
+        program = replace(program, events=tuple(events))
+        dialect = machine.dialect.with_commands(thread_synchronized="G33")
+        inch = replace(machine, dialect=dialect, output_units="inch", decimals=4, thread_lead_decimals=6)
+        text = self.assert_same(program, inch).splitlines()
+        self.assertIn("G33 X1.5748 Z-0.3937 K0.076923", text)
+        # At the axis words' decimals: refused in both, in the same words.
+        four = replace(inch, thread_lead_decimals=None)
+        with self.assertRaisesRegex(Exception, r"is written K0\.0769: .*Machine\.thread_lead_decimals") as python:
+            "".join(chunk.text for chunk in post_program(program, four))
+        with self.assertRaises(Exception) as rust:
+            rust_program(program, four)
+        words = [re.search(r"thread lead .*manual\)", str(e.exception)) for e in (python, rust)]
+        self.assertTrue(all(words), [str(python.exception), str(rust.exception)])
+        self.assertEqual(words[0].group(0), words[1].group(0))
 
 
 if __name__ == "__main__":

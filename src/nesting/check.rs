@@ -65,7 +65,7 @@ pub struct LeadRoomCheck {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Edge {
+pub(crate) enum Edge {
     Line(P2, P2),
     /// A circular arc of at most half a turn from `a` to `b`.
     Arc {
@@ -138,7 +138,7 @@ fn on_arc(a: P2, b: P2, ccw: bool, q: P2) -> bool {
     if ccw { s <= 0. } else { s >= 0. }
 }
 
-fn point_segment(p: P2, a: P2, b: P2) -> f64 {
+pub(crate) fn point_segment(p: P2, a: P2, b: P2) -> f64 {
     let d = sub(b, a);
     let t = (dot(sub(p, a), d) / dot(d, d)).clamp(0., 1.);
     dist(p, [a[0] + t * d[0], a[1] + t * d[1]])
@@ -161,7 +161,7 @@ fn orient(a: P2, b: P2, c: P2) -> f64 {
     robust::orient2d(k(a), k(b), k(c))
 }
 
-fn segment_segment(a: P2, b: P2, c: P2, d: P2) -> f64 {
+pub(crate) fn segment_segment(a: P2, b: P2, c: P2, d: P2) -> f64 {
     // A proper crossing, by exact predicates; a touching pair has an
     // endpoint at distance zero below.
     let (o1, o2, o3, o4) = (
@@ -181,7 +181,7 @@ fn segment_segment(a: P2, b: P2, c: P2, d: P2) -> f64 {
         .min(point_segment(d, a, b))
 }
 
-fn segment_arc(s: P2, e: P2, arc: &Edge) -> f64 {
+pub(crate) fn segment_arc(s: P2, e: P2, arc: &Edge) -> f64 {
     let Edge::Arc { a, b, c, r, ccw } = *arc else {
         unreachable!()
     };

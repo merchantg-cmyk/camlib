@@ -1258,10 +1258,18 @@ pub(crate) fn stroke_distance(a: Stroke, b: Stroke) -> f64 {
     best
 }
 /// See `PocketPlan::refuse_no_cutter_position`.
+///
+/// A pocket's tool centres clear an area. A region nowhere wider than the
+/// cutter plus its allowances leaves them none: in a slot exactly that wide
+/// (a keyway the cutter's width) they have only its centre line, which is
+/// one pass along the line, not a pocket: established CAM practice cuts a
+/// slot the tool's width as one pass with the tool centre on the path.
+/// camlib's operation for that is `Trace` (#496).
 pub(crate) fn cutter_fits_nowhere(operation: &str, radius: f64, allowance: f64) -> String {
     format!(
-        "{operation}: the cutter fits nowhere in the region, so the operation can cut nothing it was asked to: a tool centre needs {} mm to every wall (cutter radius {radius} mm + radial allowance {allowance} mm), and no part of the region is {} mm wide. Use a smaller cutter or a smaller radial allowance, or correct the region",
+        "{operation}: the cutter fits nowhere in the region, so the operation can cut nothing it was asked to: a tool centre needs {} mm to every wall (cutter radius {radius} mm + radial allowance {allowance} mm), and no part of the region is more than {} mm wide, so the tool centres have no area to clear. Use a smaller cutter or a smaller radial allowance, or correct the region. A slot exactly {} mm wide is one pass along its centre line: cut it with Trace along that line",
         radius + allowance,
+        2. * (radius + allowance),
         2. * (radius + allowance)
     )
 }

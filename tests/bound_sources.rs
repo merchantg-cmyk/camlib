@@ -348,6 +348,11 @@ fn dialect_without_dwell_max_refuses_g4_g82_and_pierce_delay_by_name() {
             && err.contains("GCodeDialect.dwell_max_s"),
         "{err}"
     );
+    // #496: the refusal says what to declare, and where from.
+    assert!(
+        err.contains("declare the controller's longest dwell, from its manual, as GCodeDialect.dwell_max_s"),
+        "{err}"
+    );
     machine["dialect"]["dwell_max_s"] = json!(1e5);
     let posted_g82 = post_program(&g82_prog, &machine).unwrap();
     assert!(posted_g82["program"].as_str().unwrap().contains("G82 X8 Y8 Z4 R11 P0.5 F150\n"));

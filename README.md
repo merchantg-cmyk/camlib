@@ -132,7 +132,9 @@ For native Windows x64 installation, build tools and PowerShell commands, see
 [Windows setup](docs/windows.md).
 
 The CadQuery example (`examples/cadquery_job.py`) also needs CadQuery/OCP
-installed in the same Python environment.
+installed in the same Python environment. The CadQuery adapter
+(`camlib.cadquery`) supports OCP 7.9.3.1 (CadQuery 2.8) and OCP 8.0.1.1
+(CadQuery 2.9 development); CI runs the Python tests on both.
 
 A portable Linux wheel (manylinux_2_28: glibc 2.28 or newer, CPython 3.12+)
 is built in Docker from the committed tree, for the machine's architecture:

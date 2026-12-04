@@ -125,10 +125,16 @@ print(program.lines, program.motions, program.unchecked)
 
 Milling material checks (`StreamChecks(material=...)`) run on posted stock
 through either export API. Every posted move is also proven not to cut deeper into the part than the comparison tolerance,
-which decides cells along walls the tool ran tangent to. Choose a tolerance
-above the program's resolution and the mesh's surface error, for example
-`MaterialCheck(target, options=camlib.material.Options(comparison_tolerance_mm=0.005))`
-at 3 decimals; the default 0.001 mm leaves those cells uncertain. A lathe setup's material check runs with
+which decides cells along walls the tool ran tangent to. A flat end run
+tangent to a wall is proven only above a gouge tolerance of e + sqrt(2)(e + d),
+for the target's surface error e and the program's rounding d (up to 0.0007 mm
+at 3 decimals): about 0.0031 mm for a default CadQuery mesh. The default
+0.001 mm leaves those cells uncertain, and the refusal names the value for
+your target. Set it no deeper than the part may be cut, for example
+`MaterialCheck(target, options=camlib.material.Options(gouge_tolerance_mm=0.005))`.
+A definite gouge (a cut deeper than the tolerance) is refused with where, how
+deep and which moves; it is fixed in the job, never by a tolerance or an
+acceptance. A lathe setup's material check runs with
 every operation, so `job.post_nc` reports it too (`program.material`).
 
 Lathe setups work the same way: a `Setup` with turning stock and

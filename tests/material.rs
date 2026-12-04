@@ -203,6 +203,57 @@ fn capped_analysis_keeps_upper_volume_and_findings_truncation_does_not_change_su
     enclose(capped.residual.volume_mm3, 80.);
 }
 
+#[test]
+fn deepest_definite_gouge_is_located_whatever_the_findings_keep() {
+    // #495: a definite gouge's refusal names where the program cut deepest.
+    // The floor target is at Z5; the stock stays at Z10 except three cells
+    // cut 0.5, 2 and 4 mm below it. One finding is kept (the first examined).
+    let depths = [(0, 4.5), (9, 3.), (3, 1.)];
+    let cells = (0..16)
+        .map(|i| {
+            let z = depths
+                .iter()
+                .find(|(cell, _)| *cell == i)
+                .map_or(10., |(_, z)| *z);
+            HeightBounds {
+                lower_mm: z,
+                upper_mm: z,
+            }
+        })
+        .collect();
+    let stock = Stock::from_snapshot(StockSnapshot {
+        spec: spec(),
+        generation: 7,
+        cells,
+    })
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let report = target(rectangle(-2., -2., 6., 6.))
+        .prepare(Options {
+            max_findings: 1,
+            ..Options::default()
+        })
+        .unwrap()
+        .check_stock(&stock, &cancel)
+        .unwrap();
+    assert!(report.stats.findings_truncated);
+    assert_eq!(report.gouge.definite_cells, 3);
+    let deepest = report.deepest_gouge.expect("a definite gouge is located");
+    // Cell 3 is x 3..4, y 0..1 on the 1 mm grid from the origin, 4 mm deep.
+    assert_eq!(deepest.cell_index, 3);
+    assert_eq!(deepest.xy_mm, [3., 0., 4., 1.]);
+    enclose(deepest.actual_height_mm, 1.);
+    enclose(deepest.gouge_height_mm, 4.);
+    assert!(deepest.gouge_height_mm[1] - deepest.gouge_height_mm[0] < 1e-9);
+    // No definite gouge, no location.
+    let clean = target(rectangle(-2., -2., 6., 6.))
+        .prepare(Options::default())
+        .unwrap()
+        .check_stock(&uniform(spec(), 10., 10.), &cancel)
+        .unwrap();
+    assert_eq!(clean.deepest_gouge, None);
+}
+
 struct Buffer(Vec<f64>);
 impl HeightRead for Buffer {
     fn scalar_len(&self) -> usize {

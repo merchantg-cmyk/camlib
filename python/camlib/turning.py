@@ -1267,11 +1267,14 @@ class TurnThread:
     """Single-point threading with a ``ThreadInsert`` tool: ``passes``
     spindle-synchronized passes (constant chip area) from ``z_start_mm`` to
     ``z_end_mm``, infeeding along ``infeed_angle_deg`` (0 radial, 29.5
-    flank), plus ``spring_passes``. Outside: down to ``major_radius_mm -
+    modified flank; at most the flank, half the insert's profile angle),
+    plus ``spring_passes``. Outside: down to ``major_radius_mm -
     depth_mm``. Inside (a boring-side tool, the job's ``bore`` at the
     minor diameter): out to ``major_radius_mm``, pulling out toward the
     axis. Posted as G33 K<lead> (LinuxCNC) or G32 F<lead> where the
-    dialect declares ``thread_synchronized``."""
+    dialect declares ``thread_synchronized``. A thread whose deepest pass
+    meets no stock in hand is refused; the stretches of its length it does
+    not cut are in its report's ``thread_uncut_z_mm``."""
 
     id: str
     tool: str
@@ -1383,7 +1386,12 @@ class TurnBoreFinish:
     bridges it on straight lines at the steepest angles the insert follows,
     as ``TurnFinish`` does outside, and the bore under each bridge is left
     for another tool: the report lists it in ``left_for_another_tool_z_mm``.
-    A bore the insert follows wholly is planned as it always was."""
+    A bore the insert follows wholly is planned as it always was.
+
+    The exit backs off the wall by the setup's ``clearance_mm``, or, where
+    the bar has less room than that in the bore, to the middle of the room
+    it has: the report's ``exit_back_off`` then gives the back-off used, the
+    clearance asked, the room and why (#493)."""
 
     id: str
     tool: str

@@ -134,19 +134,36 @@ class FanucLatheMachine(Machine):
             raise ValueError("FANUC program numbers are O1..O9999")
 
 
+# The G32 lead word's decimals at increment system IS-B, whose axis words
+# have 3 decimals of a millimetre and 4 of an inch: "Metric input 0.0001 to
+# 500.0000 mm, Inch input 0.000001 to 9.999999 inch" (FANUC Series 0i-MODEL F
+# for Lathe System Operator's Manual, B-64604EN-1/01, 3.2 "Constant lead
+# threading (G32)", Table 3.2 (a) "Ranges of lead sizes that can be
+# specified", p. 25). The lead is the F of "G32 IP_ F_" (p. 24), also in
+# inch: "Inch threading specified with address E is not allowed" (same
+# manual, 4.1.2.1 "Straight threading cycle", p. 40; E belongs to the
+# Series 10/11 program format, chapter 6). A 1/2-13 UNC lead,
+# 1/13 inch, is F0.076923. Other increment systems: declare
+# thread_lead_decimals from the control's manual.
+_IS_B_LEAD_DECIMALS = {("mm", 3): 4, ("inch", 4): 6}
+
+
 def define_machine(name, tools, *, program_number=1001, **settings):
     """``tools``: ToolSetting per turret station (number = tt, length_register
     = oo), position_after_mm where the program parks the tool for its change;
     with tool_change_position_mode="preserve_carriage" (the change moves no
     axis) each tool's carriage_to_tip_mm instead, or
-    tool_change_tip_within_mm=(x radius, z) for the tool post."""
+    tool_change_tip_within_mm=(x radius, z) for the tool post. The thread
+    lead's decimals are IS-B's for 3 decimal millimetre or 4 decimal inch
+    output (4 and 6), unless thread_lead_decimals says otherwise."""
+    lead = _IS_B_LEAD_DECIMALS.get((settings.get("output_units"), settings.get("decimals")))
     return FanucLatheMachine(
         name,
         tuple(tools),
         dialect=_dialect(),
         planes=("xz",),
         program_number=program_number,
-        **{"tool_change_position_mode": "table", **settings},
+        **{"tool_change_position_mode": "table", "thread_lead_decimals": lead, **settings},
     )
 
 

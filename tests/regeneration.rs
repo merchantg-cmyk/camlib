@@ -910,3 +910,21 @@ fn an_end_position_is_only_for_planned_milling_runs() {
         assert!(m.validate().unwrap_err().contains("end position needs finite"));
     }
 }
+
+
+#[test]
+fn an_operation_that_cannot_rise_to_its_clearance_from_where_the_run_starts_says_so() {
+    // #496: the run starts with the tip below the first operation's
+    // clearance height (on a machine: a work zero so high that the tool's
+    // tip at the top of the Z travel is below it). It was refused only as
+    // "start Z 5 is below clearance_z_mm 8", naming neither where the run
+    // starts nor what to change.
+    let mut m = in_place_manifest(None);
+    m.initial_position_mm[2] = 5.;
+    let error = uncached(&m).unwrap_err();
+    assert!(
+        error.starts_with("operation face cannot start where the run starts (start Z 5 is below clearance_z_mm 8): ")
+            && error.contains("Start the setup higher; where that is already the top of the machine's Z travel, set the work zero lower or use a shorter tool; or lower clearance_z_mm"),
+        "{error}"
+    );
+}

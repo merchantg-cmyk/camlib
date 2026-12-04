@@ -163,6 +163,38 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         run: python -m unittest discover -s bench -p "test_*.py"
 
+  # The job above installs the released CadQuery (2.8: OCP 7.9.3.1). The
+  # CadQuery adapter is also used with OCP 8.0.1.1 (CadQuery 2.9 development,
+  # which pins it), and OCP 8 binds some calls differently: TopoDS.Face_s no
+  # longer exists (#494). The same Python tests run here on OCP 8, with
+  # CadQuery at a fixed commit so a CadQuery change cannot fail unrelated PRs.
+  # Raise the commit in a pull request of its own.
+  python-ocp8:
+    name: Python (ubuntu-latest, tests with CadQuery on OCP 8.0.1.1)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@1.100
+      - uses: Swatinem/rust-cache@v2
+      - name: Install CadQuery on OCP 8.0.1.1
+        run: |
+          python -m pip install "cadquery-ocp==8.0.1.1" "cadquery @ git+https://github.com/CadQuery/cadquery@c3486d1a5a7b29ecc5eae074b8fbf4ac019abdd1"
+          python -c "import OCP, cadquery; print('OCP', OCP.__version__, 'CadQuery', cadquery.__version__)"
+      - name: Build the engine and Python extension
+        run: cargo build --release --workspace --all-features
+        env:
+          PYO3_PYTHON: python
+      - name: Tests
+        run: python -m unittest discover -s python/tests
+        env:
+          PYTHONPATH: python
+
   bench:
     name: Benchmark expectations
     needs: changes

@@ -66,6 +66,8 @@ pub struct DefaultPost {
     /// The operation currently being posted (for dwell refusals that name it).
     pub operation: Option<String>,
     spindle_on: bool,
+    /// The beam is fired (`Event::Beam`/`Event::BeamMark` on, not yet off).
+    beam_on: bool,
     /// The beam process the controller is in (`beam_mark = "mode"`): marking
     /// (true), cutting (false) or not yet selected by this program.
     beam_marking: Option<bool>,
@@ -231,6 +233,7 @@ impl DefaultPost {
             source_event: None,
             operation: None,
             spindle_on: false,
+            beam_on: false,
             beam_marking: None,
             coolant_mode: Coolant::Off,
             css: false,
@@ -334,6 +337,17 @@ impl DefaultPost {
         values: &[f64],
         dimensional: bool,
     ) -> Result<Vec<String>, String> {
+        self.words_at(addresses, values, dimensional, self.machine.decimals)
+    }
+    /// `words` at `decimals` (a thread lead at the machine's
+    /// `thread_lead_decimals`), every other rule of the word the same.
+    fn words_at(
+        &self,
+        addresses: &[&str],
+        values: &[f64],
+        dimensional: bool,
+        decimals: u32,
+    ) -> Result<Vec<String>, String> {
         let d = &self.machine.dialect;
         let mut values = values.to_vec();
         if d.x_diameter && dimensional {
@@ -348,7 +362,7 @@ impl DefaultPost {
             &addresses.concat(),
             &values,
             unit,
-            self.machine.decimals as usize,
+            decimals as usize,
         )?;
         match &self.machine.controller {
             Some(Controller::HaasNGC(_)) if dimensional => {
@@ -580,6 +594,7 @@ impl DefaultPost {
                     self.emit(&[code, &s])?;
                 }
                 self.spindle_on = *rpm != 0.;
+                self.beam_on = false;
                 self.rpm = *rpm;
                 if *rpm != 0. {
                     self.spindle_direction = Some(*direction);
@@ -619,6 +634,7 @@ impl DefaultPost {
                 if *power_percent == 0. {
                     self.emit(&[d.code("spindle_off")?])?;
                     self.spindle_on = false;
+                    self.beam_on = false;
                     return Ok(());
                 }
                 // After marking (or at the program's first cut) the cutting
@@ -630,6 +646,7 @@ impl DefaultPost {
                 let s = self.word(&d.speed_word, power_percent * s_max / 100., false)?;
                 self.emit(&[d.code(&d.beam_effect)?, &s])?;
                 self.spindle_on = true;
+                self.beam_on = true;
                 Ok(())
             }
             Event::BeamStart { .. } => Err(
@@ -659,6 +676,7 @@ impl DefaultPost {
                 let s = self.word(&d.speed_word, power_percent * s_max / 100., false)?;
                 self.emit(&[d.code(&d.beam_effect)?, &s])?;
                 self.spindle_on = true;
+                self.beam_on = true;
                 Ok(())
             }
             Event::HeightControl { on } => {
@@ -707,6 +725,7 @@ impl DefaultPost {
                     self.emit(&[d.code("css_on")?, &limit, &s, spindle])?;
                 }
                 self.spindle_on = true;
+                self.beam_on = false;
                 self.css = true;
                 self.rpm = *max_rpm;
                 self.spindle_direction = Some(*direction);
@@ -760,9 +779,20 @@ impl DefaultPost {
                 }
                 self.emit(&[d.code("spindle_orient")?])?;
                 self.spindle_on = false;
+                self.beam_on = false;
                 Ok(())
             }
             Event::Dwell { seconds } => {
+                if self.beam_on && d.beam_effect == "spindle_ccw" {
+                    // The beam is off while the machine stands still (#488,
+                    // `Dialect::dark_dwell`): refused, not written as a dwell
+                    // that pierces nothing.
+                    let prefix = self
+                        .operation
+                        .as_deref()
+                        .map_or(String::new(), |op| format!("{op}: "));
+                    return Err(format!("{prefix}{}", d.dark_dwell(*seconds)?));
+                }
                 let text = self.dwell_value(*seconds, false)?;
                 self.emit(&[d.code("dwell")?, &format!("{}{text}", d.dwell_word)])
             }
@@ -1202,6 +1232,7 @@ impl DefaultPost {
             None | Some(Controller::Carvera(_)) => {}
         }
         self.spindle_on = false;
+        self.beam_on = false;
         self.coolant_mode = Coolant::Off;
         Ok(())
     }
@@ -1415,7 +1446,7 @@ impl DefaultPost {
             .map_or(String::new(), |op| format!("{op}: "));
         let Some(max_s) = d.dwell_max_s else {
             return Err(format!(
-                "{prefix}dwell {seconds} s cannot be written: the dialect declares no dwell range (GCodeDialect.dwell_max_s)"
+                "{prefix}dwell {seconds} s cannot be written: the dialect declares no dwell range (GCodeDialect.dwell_max_s); declare the controller's longest dwell, from its manual, as GCodeDialect.dwell_max_s (camlib assumes none for any controller)"
             ));
         };
         let step = if milliseconds {
@@ -1487,19 +1518,22 @@ impl DefaultPost {
             // tolerance (#469: a 2 mm lead at 4 decimals in inches is
             // F0.0787, 1.99898 mm, and was refused only when the program
             // was read back, as a motion that "differs").
+            // A control may read the lead finer than its axis words
+            // (`Machine::thread_lead_decimals`: FANUC's G32 F to 6 inch
+            // decimals at IS-B).
             let lead = feed / rpm;
-            let word = self.words(&[&d.thread_lead_word], &[lead], true)?;
             let m = &self.machine;
+            let decimals = m.thread_lead_decimals.unwrap_or(m.decimals);
+            let word = self.words_at(&[&d.thread_lead_word], &[lead], true, decimals)?;
             let written: f64 = word[0][d.thread_lead_word.len()..]
                 .parse::<f64>()
                 .map_err(|e| e.to_string())?
                 * m.unit();
             if (written - lead).abs() > m.feed_tolerance_mm_min / rpm {
                 return Err(format!(
-                    "thread lead {} mm is written {}: not within the feed tolerance at {rpm} rpm; use a lead representable at {} decimals ({}): the nearest is {} mm",
+                    "thread lead {} mm is written {}: not within the feed tolerance at {rpm} rpm; the lead word is written at {decimals} decimals ({}): the nearest is {} mm, a thread of another lead. If the control reads the lead to more decimals than that, declare them (Machine.thread_lead_decimals, from the control's manual)",
                     (lead * 1e9).round() / 1e9,
                     word[0],
-                    m.decimals,
                     m.output_units,
                     (written * 1e9).round() / 1e9
                 ));

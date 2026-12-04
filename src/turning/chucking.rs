@@ -122,6 +122,73 @@ impl ChuckGrip {
     }
 }
 
+/// The part lies within the stock across z (#482): nowhere along its length
+/// is its outer radius certainly more than the stock has there. A part that
+/// asks for material the stock does not have cannot be made from it,
+/// whatever the moves; refused before any is planned, with the radius,
+/// where, and the stock's there. Inside likewise (#493): nowhere is the
+/// part's bore certainly smaller than the hole the stock already has there
+/// (a tube whose hole is larger than the part's bore), which no cut can
+/// fill. Compared over the bore's own length only.
+///
+/// Compared cell by cell on the stock's bounds, with the setup's tolerance
+/// (as `ChuckGrip::check` compares the part with the jaws' radius): a plain
+/// bar's cells are its radius, and a carried stock's are what the chucking
+/// before left, so a diameter that chucking finished to the part passes.
+/// Only what is certain is refused: the part against the most material a
+/// cell can hold (its outer upper bound).
+pub(super) fn within_stock(
+    job: &TurningJob,
+    part: &Envelope,
+    stock: &TurnStock,
+) -> Result<(), String> {
+    let tol = job.tolerance_mm;
+    let [z_lo, z_hi] = job.part.z_range();
+    // The part's bore and its length [deepest, front].
+    let bore = job
+        .bore
+        .as_ref()
+        .map(|b| Ok::<_, String>((b.envelope(tol / 4.)?, b.z_range())))
+        .transpose()?;
+    for (i, c) in stock.cells().iter().enumerate() {
+        let [z0, z1] = stock.bin(i);
+        let (a, b) = (z0.max(z_lo), z1.min(z_hi));
+        if b - a <= SLIVER {
+            continue;
+        }
+        // The hole the stock certainly has here (where it has material)
+        // against the bore the part declares over the same stretch.
+        let hole = c.inner.lower_mm;
+        if let Some((envelope, [deepest, front])) = &bore
+            && c.outer.upper_mm > hole
+            && hole > tol
+        {
+            let (lo, hi) = (a.max(*deepest), b.min(*front));
+            if hi - lo > SLIVER
+                && let Some([least, _]) = envelope.radius_range(lo + SLIVER, hi - SLIVER)
+                && least < hole - tol
+            {
+                return Err(format!(
+                    "the part's bore is radius {least} between z {lo} and z {hi}, but the stock already has a hole of radius {hole} there: the part must lie within the stock; use stock whose hole is no larger than the part's bore (bore_radius_mm), or correct the part's bore"
+                ));
+            }
+        }
+        // Inside the stretch, not at its ends: a shoulder of the part that
+        // stands exactly where the stock steps (a carried stock's own
+        // shoulder) has both radii at that one z, and belongs to the
+        // stretch on its larger side.
+        if let Some([_, high]) = part.radius_range(a + SLIVER, b - SLIVER)
+            && high > c.outer.upper_mm + tol
+        {
+            return Err(format!(
+                "the part reaches radius {high} between z {a} and z {b}, more than the stock's radius {} there: the part must lie within the stock; use stock at least as large as the part (outer_radius_mm), or correct where the part sits",
+                c.outer.upper_mm
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// With a declared grip: an operation whose own target lies behind the
 /// chuck face asks to cut where the jaws hold the work. Refused by name,
 /// before any move. (Roughing and finishing have no such target: they stop

@@ -1267,3 +1267,199 @@ fn multistart_drilling_preserves_actual_cuts_stock_and_final_pose() {
     assert_eq!(cuts(&am),cuts(&bm));
     for m in bm.iter().filter(|m|m.kind.is_rapid() && m.curve.start()[..2]!=m.curve.end()[..2]) { assert!(m.curve.start()[2]>=12. && m.curve.end()[2]>=12.); }
 }
+
+/// The fixture's 40 x 24 x 10 block with its top cleared to Z6 except a rib
+/// standing full height over X17..21 (whole-cell bounds, as a roughing pass
+/// leaves them), and the height of that part at (x, y) for the independent
+/// check.
+fn floors_beside_rib() -> (Stock, impl Fn(f64, f64) -> f64) {
+    let spec = fixture().stock.height().unwrap().clone();
+    let (rib, floor, top) = ((17., 21.), 6., 10.);
+    let height = move |x: f64, _y: f64| if (rib.0..=rib.1).contains(&x) { top } else { floor };
+    let c = spec.cell_size_mm;
+    let nx = ((spec.max_mm[0] - spec.min_mm[0]) / c).round() as usize;
+    let ny = ((spec.max_mm[1] - spec.min_mm[1]) / c).round() as usize;
+    let mut bounds = Vec::with_capacity(nx * ny);
+    for _j in 0..ny {
+        for i in 0..nx {
+            let x0 = spec.min_mm[0] + i as f64 * c;
+            // A cell touching the rib is bounded by both heights.
+            let touches = x0 <= rib.1 && x0 + c >= rib.0;
+            let inside = x0 >= rib.0 && x0 + c <= rib.1;
+            let (lo, hi) = match (inside, touches) {
+                (true, _) => (top, top),
+                (false, true) => (floor, top),
+                _ => (floor, floor),
+            };
+            bounds.push(HeightBounds { lower_mm: lo, upper_mm: hi });
+        }
+    }
+    let initial = InitialStock {
+        source_id: "floors-beside-rib".into(),
+        revision: "1".into(),
+        source_sha256: "0".repeat(64),
+        source_to_setup: WorkFrame::identity(),
+        uncertainty_mm: 0.,
+        representation: "whole_cell_top_down".into(),
+        bounds,
+    };
+    (Stock::from_initial(spec, &initial).unwrap(), height)
+}
+
+fn drill_with_stock(op: DrillingOperation, stock: &Stock) -> Result<camlib::operation::OperationPlan, String> {
+    let m = fixture();
+    camlib::operation::OperationPlan::prepare_with_stock(
+        Operation::Drilling(op),
+        &m.tools[0],
+        stock,
+        m.initial_position_mm,
+        1,
+        &AtomicBool::new(false),
+    )
+}
+
+#[test]
+fn an_r_plane_over_cleared_floors_beside_a_taller_rib_is_drilled_from_it() {
+    // #496: holes on floors cleared to Z6 either side of a rib still at the
+    // original top Z10, the R plane at Z7. The rapid down from clearance
+    // stops at R over each hole, where the stock is at Z6: drillable, as on
+    // the machine. Against the stock box alone (no stock to prove the floors
+    // on) it stays refused, as before.
+    let cancel = AtomicBool::new(false);
+    let (stock0, height) = floors_beside_rib();
+    let radius = fixture().tools[0].cutter.diameter_mm / 2.;
+    for canned in [false, true] {
+        let mut op = drilling();
+        op.retract_z_mm = Some(7.);
+        op.canned_cycle = canned;
+        assert!(
+            drill_plan(op.clone()).err().unwrap().contains("must be above the stock top 10"),
+            "the stock box alone proves nothing below its top"
+        );
+        let (target, peck) = (op.depth_z_mm, op.peck_mm.unwrap());
+        let mut plan = drill_with_stock(op.clone(), &stock0).unwrap();
+        let mut stock = stock0.clone();
+        let mut moves = vec![];
+        while let Some(m) = plan.next_motion_with_stock(&stock, &cancel).unwrap() {
+            commit(&mut stock, &m);
+            moves.push(m);
+        }
+        // Independent check, from the declared floors and rib (not the
+        // planner's stock): no rapid brings the drill's footprint down to
+        // the part's material anywhere along it.
+        let material_under = |p: Vec3| {
+            let mut top = f64::NEG_INFINITY;
+            for k in 0..=64 {
+                let a = TAU * k as f64 / 64.;
+                for r in [0., radius / 2., radius] {
+                    top = top.max(height(p[0] + r * a.cos(), p[1] + r * a.sin()));
+                }
+            }
+            top
+        };
+        // (Below R, a canned cycle's rapids run up and down the hole the
+        // drill has cut over a hole's centre: the re-entry to just above the
+        // last peck and the rapid out. Not material: only their part above R
+        // is held to it.)
+        let in_hole = |m: &Motion, p: Vec3| {
+            let (a, b) = (m.curve.start(), m.curve.end());
+            a[..2] == b[..2] && op.centers_mm.iter().any(|c| c[..] == a[..2]) && p[2] <= 7.
+        };
+        for m in moves.iter().filter(|m| m.kind.is_rapid()) {
+            for k in 0..=100 {
+                let t = k as f64 / 100.;
+                let (a, b) = (m.curve.start(), m.curve.end());
+                let p: Vec3 = std::array::from_fn(|i| a[i] + t * (b[i] - a[i]));
+                if in_hole(m, p) {
+                    continue;
+                }
+                assert!(p[2] > material_under(p), "rapid into material at {p:?}: {m:?}");
+            }
+        }
+        // Each hole: the drill comes down to R by rapid, pecks from R (as
+        // the canned cycle measures them) and reaches the target.
+        for c in &op.centers_mm {
+            let at: Vec<_> = moves
+                .iter()
+                .filter(|m| m.curve.start()[..2] == c[..] && m.curve.end()[..2] == c[..])
+                .collect();
+            let plunges: Vec<f64> = at
+                .iter()
+                .filter(|m| m.kind == MoveKind::Plunge)
+                .map(|m| m.curve.end()[2])
+                .collect();
+            assert_eq!(plunges.first().copied(), Some(7. - peck), "{canned}: {at:?}");
+            assert_eq!(plunges.last().copied(), Some(target), "{canned}: {at:?}");
+            assert!(
+                at.iter()
+                    .any(|m| m.kind == MoveKind::Rapid && m.curve.end()[2] == 7. && m.curve.start()[2] > 7.),
+                "{canned}: rapid down to R"
+            );
+        }
+    }
+    // A hole over the rib: the R plane is below the stock there. Refused,
+    // naming the hole, the stock's height and what to change.
+    let mut op = drilling();
+    op.retract_z_mm = Some(7.);
+    op.centers_mm = vec![[10., 12.], [19., 12.]];
+    let error = drill_with_stock(op, &stock0).err().unwrap();
+    assert!(
+        error.contains("hole 1 at (19, 12) has stock up to Z10")
+            && error.contains("raise retract_z_mm above Z10, or clear that stock first"),
+        "{error}"
+    );
+    // Below the original top, what stands above the flutes is checked
+    // against the stock beside the hole on every feed move: a drill with
+    // 3.5 mm of flute under an 8 mm shank, 4 mm from the rib at Z10, would
+    // bring its shank (from Z7.5 at the bottom) onto the rib. Refused,
+    // naming the shank and the rib's top; 5 mm from the rib it clears it.
+    let mut short = fixture().tools[0].clone();
+    short.cutter.cutting_length_mm = 3.5;
+    short.cutter.shank_diameter_mm = 8.;
+    let near_rib = |x: f64| {
+        let mut op = drilling();
+        op.retract_z_mm = Some(7.);
+        op.centers_mm = vec![[x, 12.]];
+        let mut plan = camlib::operation::OperationPlan::prepare_with_stock(
+            Operation::Drilling(op),
+            &short,
+            &stock0,
+            fixture().initial_position_mm,
+            1,
+            &cancel,
+        )?;
+        let mut stock = stock0.clone();
+        while let Some(m) = plan.next_motion_with_stock(&stock, &cancel)? {
+            let d = stock
+                .preview_sweep(&short.prepare().unwrap(), &m, 1., fixture().sweep, &cancel)
+                .unwrap();
+            stock.apply_delta(&d).unwrap();
+        }
+        Ok::<_, String>(())
+    };
+    let error = near_rib(13.).err().unwrap();
+    assert!(error.contains("shank") && error.contains("Z10.000"), "{error}");
+    near_rib(12.).unwrap();
+    // An R plane at the floor itself (no gap above the material) is refused.
+    let mut op = drilling();
+    op.retract_z_mm = Some(6.);
+    assert!(drill_with_stock(op, &stock0).err().unwrap().contains("has stock up to Z6"));
+    // Over the uncut block, the existing behaviour: refused below the top,
+    // and above it pecks still start from the stock top.
+    let full = Stock::new(fixture().stock.height().unwrap().clone()).unwrap();
+    let mut op = drilling();
+    op.retract_z_mm = Some(7.);
+    assert!(drill_with_stock(op, &full).err().unwrap().contains("has stock up to Z10"));
+    let mut op = drilling();
+    op.retract_z_mm = Some(11.);
+    let mut plan = drill_with_stock(op.clone(), &full).unwrap();
+    let mut stock = full.clone();
+    let first = loop {
+        let m = plan.next_motion_with_stock(&stock, &cancel).unwrap().unwrap();
+        commit(&mut stock, &m);
+        if m.kind == MoveKind::Plunge {
+            break m;
+        }
+    };
+    assert_eq!(first.curve.end()[2], 10. - op.peck_mm.unwrap());
+}

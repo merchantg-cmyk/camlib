@@ -926,6 +926,19 @@ impl Decoder {
                             "NC dwell {seconds} s exceeds the controller range {max_s} s (GCodeDialect.dwell_max_s)"
                         ));
                     }
+                    // A beam fired with M4 (beam_effect "spindle_ccw", GRBL
+                    // dynamic laser power) is off while the machine stands
+                    // still, so a dwell under it pierces nothing (#488;
+                    // `GCodeDecoder.beam_on_at_rest`).
+                    if self.rpm != 0.
+                        && d.beam_effect == "spindle_ccw"
+                        && self
+                            .active
+                            .as_ref()
+                            .is_some_and(|t| self.beams.contains(&t.tool))
+                    {
+                        return Err(format!("NC {}", d.dark_dwell(seconds)?));
+                    }
                     output.push(Event::Dwell { seconds });
                 }
                 "end" => {

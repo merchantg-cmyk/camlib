@@ -358,13 +358,22 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
         statuses.sort();
         statuses.dedup();
         let first = refused[0];
+        // Leaving the machine's travel is not something to accept (#489, as
+        // `camlib.export.ExportRefused`): say what moves the program back.
+        let change = if refused.iter().any(|f| leaves_travel(f)) {
+            "move the parts, the setup's work offset or its start inside the machine's travel, or declare the machine's real travel if this one is wrong".to_string()
+        } else {
+            format!(
+                "fix the job, or accept {} to release it anyway",
+                statuses.join(", ")
+            )
+        };
         let message = format!(
-            "export refused: {} move(s) with unaccepted {} verification results (first at move {}: {}); fix the job, or accept {} to release it anyway",
+            "export refused: {} move(s) with unaccepted {} verification results (first at move {}: {}); {change}",
             refused.len(),
             statuses.join("/"),
             first.completed.map_or("None".into(), |c| c.to_string()),
             describe(first),
-            statuses.join(", ")
         );
         // As `ExportRefused.findings`: the unaccepted results.
         let findings = refused.into_iter().cloned().collect();
@@ -948,11 +957,79 @@ fn describe(result: &Finding) -> String {
         );
     }
     let d = detail.get("finding").unwrap_or(detail);
-    format!(
-        "{} {}",
-        d.get("kind").and_then(Value::as_str).unwrap_or("finding"),
+    let kind = d.get("kind").and_then(Value::as_str).unwrap_or("finding");
+    let mut text = format!(
+        "{kind} {}",
         d.get("object_id")
             .and_then(Value::as_str)
             .unwrap_or("(no object)")
-    )
+    );
+    // Where, by how much, and (when the finding states it) which axis and
+    // limit (#489; as `camlib.export.describe`).
+    if kind == "machine_travel" {
+        if let Some(why) = d.get("detail").and_then(Value::as_str) {
+            text += &format!(": {why}");
+        }
+        let witness = d.get("witness");
+        let tip = witness
+            .and_then(|w| w.get("tip_mm"))
+            .and_then(Value::as_array)
+            .map(|t| t.iter().filter_map(Value::as_f64).collect::<Vec<_>>());
+        let beyond = witness
+            .and_then(|w| w.get("margin_lower_mm"))
+            .and_then(Value::as_f64);
+        if let (Some(tip), Some(beyond)) = (tip, beyond) {
+            let at: Vec<String> = tip.iter().map(|v| format!("{v:.3}")).collect();
+            text += &format!(
+                " (the tip at work ({}) mm, {beyond:.3} mm or more beyond it)",
+                at.join(", ")
+            );
+        }
+    }
+    text
+}
+
+/// Whether a gated result is a move beyond the machine's travel.
+fn leaves_travel(result: &Finding) -> bool {
+    result.findings.iter().any(|detail| {
+        detail
+            .get("finding")
+            .unwrap_or(detail)
+            .get("kind")
+            .and_then(Value::as_str)
+            == Some("machine_travel")
+    })
+}
+
+#[cfg(test)]
+mod refusal_words {
+    use super::*;
+
+    #[test]
+    fn a_move_past_the_travel_is_named_where_and_not_offered_an_acceptance() {
+        // #489: as camlib.export.describe and ExportRefused.
+        let travel = Finding {
+            completed: Some(8),
+            status: "violation".into(),
+            findings: vec![serde_json::json!({"finding": {
+                "kind": "machine_travel", "object_id": "machine",
+                "detail": "Tip exceeds configured travel after rigid work-to-machine transform",
+                "witness": {"fraction": 0.5, "tip_mm": [120.5, 3.0, 7.5], "margin_lower_mm": 20.5}
+            }})],
+        };
+        assert!(leaves_travel(&travel));
+        assert_eq!(
+            describe(&travel),
+            "machine_travel machine: Tip exceeds configured travel after rigid work-to-machine transform (the tip at work (120.500, 3.000, 7.500) mm, 20.500 mm or more beyond it)"
+        );
+        let contact = Finding {
+            completed: Some(8),
+            status: "violation".into(),
+            findings: vec![
+                serde_json::json!({"finding": {"kind": "holder_collision", "object_id": "vise"}}),
+            ],
+        };
+        assert!(!leaves_travel(&contact));
+        assert_eq!(describe(&contact), "holder_collision vise");
+    }
 }

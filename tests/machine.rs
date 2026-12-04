@@ -594,6 +594,7 @@ fn posted(header: &[&str], blocks: &[Block]) -> (Vec<camlib::post::Line>, Vec<ca
             deviation_bound_mm: None,
             control_effects: Some(vec![]),
             cycle_event_index: None,
+            opens_cycle: false,
         });
     }
     (lines, checked)
@@ -1105,4 +1106,110 @@ fn a_lift_past_material_above_its_start_is_still_found() {
     let lift = stock_findings(&r, 3);
     assert!(!lift.is_empty(), "{r:?}");
     assert!(lift.iter().all(|f| f.status == Status::Uncertain));
+}
+
+/// `posted`, with block `cycle` a canned-cycle block (`opens_cycle`, no
+/// decoded move of its own) and the moves `covered` it runs after it, as
+/// records that write no block (`cycle_event_index`).
+fn posted_cycle(
+    blocks: &[Block],
+    cycle: usize,
+    covered: &[(Vec3, Vec3)],
+) -> (Vec<camlib::post::Line>, Vec<camlib::post::Checked>) {
+    let (lines, mut checked) = posted(&[], blocks);
+    checked[cycle].opens_cycle = true;
+    let after = checked.split_off(cycle + 1);
+    let next_line = lines[cycle].number + 1;
+    let first_id = checked.len() as u64 + 1;
+    for (k, (start, end)) in covered.iter().enumerate() {
+        checked.push(camlib::post::Checked {
+            event_index: cycle + 1 + k,
+            line_interval: [next_line, next_line - 1],
+            motion: Some(Motion {
+                id: first_id + k as u64,
+                operation: "op".into(),
+                tool: "t1".into(),
+                kind: MoveKind::Rapid,
+                curve: Curve::Line { start: *start, end: *end },
+                feed_mm_min: None,
+            }),
+            deviation_bound_mm: None,
+            control_effects: Some(vec![]),
+            cycle_event_index: Some(cycle),
+            opens_cycle: false,
+        });
+    }
+    assert!(after.is_empty(), "the cycle is the last block here");
+    (lines, checked)
+}
+
+fn cycle_travel(m: Model, blocks: &[Block], cycle: usize, covered: &[(Vec3, Vec3)]) -> Vec<Finding> {
+    let (lines, checked) = posted_cycle(blocks, cycle, covered);
+    let mut s = Session::new(m.clone(), manifest(), &dialect_definition(&m), &|| false).unwrap();
+    s.chunk(&lines, &checked, &|| false).unwrap();
+    let motions = checked.iter().filter(|c| c.motion.is_some()).count() as u64;
+    s.finish(motions, &|| false)
+        .unwrap()
+        .findings
+        .iter()
+        .filter(|f| f.kind == "machine_travel")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_canned_cycle_block_commands_its_axes_from_where_its_first_move_starts() {
+    // #496: the first hole of a program as a canned cycle straight from home
+    // (X and Y on their minimums): `G0 Z10`, then `G83 X50 Y40 Z5 R12 ...`.
+    // The cycle's block names X and Y, but the machine is exactly at home
+    // when the cycle's first move (to X50 Y40) starts, as when the same move
+    // is written `G0 X50 Y40`: the start is inside, and the interval enters
+    // X and Y along that move. It was refused as uncertain at home.
+    let m = homed(WorkFrame::identity());
+    let down = ("G0 Z10", Some((HOME_TIP, [0., 0., 10.])));
+    let cycle = ("G83 X50 Y40 Z5 R12 Q2 F100", None);
+    let moves = [
+        ([0., 0., 10.], [50., 40., 10.]),
+        ([50., 40., 10.], [50., 40., 5.]),
+        ([50., 40., 5.], [50., 40., 10.]),
+    ];
+    let found = cycle_travel(m.clone(), &[down, cycle], 1, &moves);
+    assert!(found.is_empty(), "{found:?}");
+    // The explicit moves of the same hole: the same verdict.
+    let explicit = exact_axes_travel(
+        m.clone(),
+        &[],
+        &[
+            down,
+            ("G0 X50 Y40", Some(moves[0])),
+            ("G1 Z5 F100", Some(moves[1])),
+            ("G0 Z10", Some(moves[2])),
+        ],
+    );
+    assert!(explicit.is_empty(), "{explicit:?}");
+    // The cycle's words still command its axes: a hole whose position is
+    // within the interval of the X minimum straddles it where the move ends,
+    // and one beyond it by more than the interval is a violation.
+    for (x, status) in [(0.01, Status::Uncertain), (-0.03, Status::Violation)] {
+        let moves = [
+            ([0., 0., 10.], [x, 40., 10.]),
+            ([x, 40., 10.], [x, 40., 5.]),
+            ([x, 40., 5.], [x, 40., 10.]),
+        ];
+        let found = cycle_travel(m.clone(), &[down, ("G83 X.. Y40 Z5 R12 Q2 F100", None)], 1, &moves);
+        let first = found.iter().find(|f| f.motion_id == Some(3)).unwrap_or_else(|| panic!("{found:?}"));
+        assert_eq!((first.status, first.bodies[0].as_str(), first.fraction), (status, "axis_x", 1.));
+    }
+    // A cycle at the hole the machine already stands over (X0 Y0 at home)
+    // moves no axis in X or Y, yet its block commands them: the machine goes
+    // to the commanded work position, which the interval places, so they
+    // straddle their minimums from the cycle's first move on.
+    let moves = [([0., 0., 10.], [0., 0., 5.]), ([0., 0., 5.], [0., 0., 10.])];
+    let found = cycle_travel(m.clone(), &[down, ("G81 X0 Y0 Z5 R12 F100", None)], 1, &moves);
+    assert!(
+        found.iter().any(|f| f.status == Status::Uncertain
+            && f.bodies[0] == "axis_x"
+            && f.motion_id == Some(3)),
+        "{found:?}"
+    );
 }

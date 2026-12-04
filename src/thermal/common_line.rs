@@ -986,6 +986,8 @@ pub(super) struct Emit<'a> {
     pub probe: &'a dyn Fn(&PreparedAssembly, Curve, &str) -> Result<(), String>,
     pub kerf_probe: &'a PreparedAssembly,
     pub crater_probe: &'a PreparedAssembly,
+    /// The sheet the pierce and the lead lie on (#485).
+    pub sheet: &'a super::sheet::Sheet,
     /// The straight lead-in, along the extension of the line.
     pub lead_mm: f64,
     pub top: f64,
@@ -1020,6 +1022,7 @@ impl Cut {
         }
         let mut chosen = None;
         let mut refusal = String::new();
+        let mut off_sheet = String::new();
         for (start, end) in [(order[0], order[1]), (order[1], order[0])] {
             let length = dist(start, end);
             let u = [(end[0] - start[0]) / length, (end[1] - start[1]) / length];
@@ -1043,19 +1046,48 @@ impl Cut {
                     "common-line kerf path",
                 )
             });
-            match checked {
-                Ok(()) => {
+            // On the sheet, with the kerf: the pierce, and the lead from it
+            // to the line's end (#485).
+            let on_sheet = e
+                .sheet
+                .point(pierce)
+                .and_then(|()| {
+                    e.sheet
+                        .curve(&line(at(pierce, e.z_cut), at(start, e.z_cut)))
+                })
+                .map_err(|o| {
+                    o.refusal_with(
+                        "common-line pierce point or lead",
+                        "shorten lead_in length_mm or use a larger sheet",
+                    )
+                });
+            match (checked, on_sheet) {
+                (Ok(()), Ok(())) => {
                     chosen = Some((start, end, pierce, length));
                     break;
                 }
-                Err(error) if refusal.is_empty() => refusal = error,
-                Err(_) => {}
+                (Err(error), _) if refusal.is_empty() => refusal = error,
+                (Ok(()), Err(off)) if off_sheet.is_empty() => off_sheet = off,
+                _ => {}
             }
         }
         let Some((start, end, pierce, length)) = chosen else {
+            if refusal.is_empty() {
+                return Err(format!(
+                    "common line between parts {} and {}: the pierce on the extension of the line, lead_in length_mm {} from either end, is not on the sheet: {off_sheet}",
+                    self.parts[0], self.parts[1], e.lead_mm
+                ));
+            }
             return Err(format!(
-                "common line between parts {} and {}: no pierce on the extension of the line, lead_in length_mm {} from either end, is clear of the parts; lengthen lead_in length_mm (the pierce needs pierce_clearance_mm beyond half a kerf from both parts): {refusal}",
-                self.parts[0], self.parts[1], e.lead_mm
+                "common line between parts {} and {}: no pierce on the extension of the line, lead_in length_mm {} from either end, is clear of the parts; lengthen lead_in length_mm (the pierce needs pierce_clearance_mm beyond half a kerf from both parts): {refusal}{}",
+                self.parts[0],
+                self.parts[1],
+                e.lead_mm,
+                if off_sheet.is_empty() {
+                    String::new()
+                } else {
+                    format!("; at the other end {off_sheet}")
+                }
             ));
         };
         let mut steps = vec![];
