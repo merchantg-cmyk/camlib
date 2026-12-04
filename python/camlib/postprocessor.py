@@ -4162,7 +4162,11 @@ class PostEngine:
             scheduling['policy']['junction_mode'] = 'exact_stop'
             settings['motion_scheduling'] = scheduling
         session = native.IntentSession(
-            _json(replace(program, events=()).to_dict()), _json(settings), _json(lines), _held_json(decoder.held)
+            _json(replace(program, events=()).to_dict()),
+            _json(settings),
+            _json(lines),
+            _held_json(decoder.held),
+            self.setup_tolerance_mm,
         )
         session.check_cancel(cancel)
         first = Chunk(session.take_begin())

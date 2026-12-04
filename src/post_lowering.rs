@@ -291,6 +291,15 @@ pub fn certify(
     decoded: &Motion,
     tolerance: f64,
 ) -> Result<f64, String> {
+    certify_with_limit(source, range, decoded, tolerance, None)
+}
+pub(crate) fn certify_with_limit(
+    source: &Motion,
+    range: [f64; 2],
+    decoded: &Motion,
+    tolerance: f64,
+    output_limit: Option<f64>,
+) -> Result<f64, String> {
     let [a, b] = range;
     if !a.is_finite() || !b.is_finite() || a < 0. || b > 1. || b <= a {
         return Err("invalid source interval".into());
@@ -348,7 +357,25 @@ pub fn certify(
         } else {
             (0., f64::INFINITY)
         };
-    let bound = sagitta + endpoint_error + post::endpoint_gap(&source.curve) + numeric;
+    let guard = post::endpoint_gap(&source.curve) + numeric;
+    let mut bound = sagitta + endpoint_error + guard;
+    if output_limit.is_some_and(|limit| bound > limit)
+        && let Some((radius, sweep, _, _)) = circular(&source.curve)
+    {
+        // Bound the same written line on eight subintervals. Linear
+        // interpolation of its endpoint errors costs at most the larger
+        // endpoint norm. Between those endpoints the source's interpolation
+        // error is <= max |p''| * dt^2 / 8. The circular component gives
+        // |p''| = radius * sweep^2 and the helical axis is linear.
+        let mut worst = endpoint_error;
+        for i in 1..8 {
+            let t = f64::from(i) / 8.;
+            let point = std::array::from_fn(|k| start[k] + t * (end[k] - start[k]));
+            worst = worst.max(distance(point, prepared.position(a + t * (b - a))?));
+        }
+        let angle = sweep * ((b - a) / 8.);
+        bound = bound.min(worst + radius * angle * angle / 8. + guard);
+    }
     if bound > radius_limit {
         return Err("lowered circular path cannot preserve radius-relative winding bound".into());
     }

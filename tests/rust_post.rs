@@ -702,6 +702,13 @@ fn setup_tolerance_bounds_arc_words_and_chord_lowering() {
     );
     assert!(!out["program"].as_str().unwrap().contains("G3 "));
 
+    // The arc's end cannot lie on the controller grid within 0.00005 mm.
+    // Checking only mathematical chord sag accepts these rounded segments.
+    let mut unrepresentable = lowered.clone();
+    unrepresentable["setup_tolerance_mm"] = 0.00005.into();
+    let error = run(&unrepresentable).unwrap_err();
+    assert!(error.contains("continuous lowering error"), "{error}");
+
     // Invalid setup_tolerance_mm or chord_tolerance_mm > machine.tolerance_mm / 2 is refused.
     for bad in [0.0, -0.001, 0.5] {
         let mut invalid = input.clone();

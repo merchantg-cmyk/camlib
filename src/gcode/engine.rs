@@ -89,13 +89,23 @@ fn is_stop_or_off(events: &[Event]) -> bool {
 
 impl Engine {
     /// `PostEngine.begin`: the initialization blocks, checked.
+    pub fn begin(
+        header: &Program,
+        machine: Machine,
+        lowering: Option<LoweringOptions>,
+        run_id: String,
+        cancel: &impl CancelSignal,
+    ) -> Result<(Self, Output), String> {
+        Self::begin_with_setup_tolerance(header, machine, lowering, None, run_id, cancel)
+    }
+    /// Begin a checked post with the turning setup's accuracy requirement.
     ///
     /// `setup_tolerance_mm`, when given (for turning setups, the setup's
     /// `tolerance_mm`), bounds circular word selection and chord lowering to
     /// `min(machine.tolerance_mm, setup_tolerance_mm)` without changing
     /// `machine.tolerance_mm` for position matching, output comparison or
     /// other machine checks.
-    pub fn begin(
+    pub fn begin_with_setup_tolerance(
         header: &Program,
         machine: Machine,
         lowering: Option<LoweringOptions>,
@@ -195,7 +205,13 @@ impl Engine {
             compensation_unwritten: false,
             tool_change_tip_within_mm: m.tool_change_tip_within_mm,
         };
-        let (session, first) = IntentChecker::begin_held(header, settings, &lines, &decoder.held)?;
+        let (session, first) = IntentChecker::begin_held_with_setup_tolerance(
+            header,
+            settings,
+            &lines,
+            &decoder.held,
+            setup_tolerance_mm,
+        )?;
         if cancel.is_cancelled() {
             return Err("post cancelled; batch not committed".into());
         }

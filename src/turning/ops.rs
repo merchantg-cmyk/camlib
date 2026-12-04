@@ -6009,12 +6009,9 @@ impl TurnReplay {
             return Err(
                 match error.split_once("; check the insert's angles against the profile") {
                     Some((what, rest)) => format!(
-                        "{what}, in the program as it was read back: a posted move is rounded to the control's \
-                         resolution, and an arc (or the chords it is written as) lies within the smaller of the \
-                         machine's tolerance_mm and the setup's tolerance_mm ({}) of the planned one, which is \
-                         more than the setup's tolerance allows here. Post with more decimals if the controller \
-                         accepts them (with a machine tolerance_mm to match), or raise the setup's \
-                         tolerance_mm{rest}",
+                        "{what}, in the program as it was read back: at the control's resolution the insert \
+                         exceeds the setup's tolerance_mm ({}) on the part. Use more decimals if the controller \
+                         accepts them and set the machine's tolerance_mm to match{rest}",
                         self.job.tolerance_mm
                     ),
                     None => error,

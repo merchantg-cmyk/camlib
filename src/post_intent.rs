@@ -111,6 +111,7 @@ pub struct IntentChecker {
     settings: Settings,
     identity: Identity,
     source_tolerance: f64,
+    setup_tolerance_mm: Option<f64>,
     line: usize,
     finished: bool,
     pending: std::collections::VecDeque<crate::post_lowering::SourceCursor>,
@@ -369,6 +370,13 @@ pub fn check_regroup_travel(
 }
 
 impl IntentChecker {
+    fn curve_tolerance(&self, curve: &Curve) -> f64 {
+        match (curve, self.setup_tolerance_mm) {
+            (Curve::Arc { .. } | Curve::Helix { .. }, Some(setup)) => setup,
+            _ => self.settings.tolerance_mm,
+        }
+    }
+
     pub fn begin(
         header: &Program,
         settings: Settings,
@@ -386,6 +394,21 @@ impl IntentChecker {
         lines: &[String],
         held: &[bool],
     ) -> Result<(Self, Output), String> {
+        Self::begin_held_with_setup_tolerance(header, settings, lines, held, None)
+    }
+
+    /// Begin independent verification with the setup's tolerance for circular moves.
+    pub fn begin_held_with_setup_tolerance(
+        header: &Program,
+        settings: Settings,
+        lines: &[String],
+        held: &[bool],
+        setup_tolerance_mm: Option<f64>,
+    ) -> Result<(Self, Output), String> {
+        if setup_tolerance_mm.is_some_and(|v| !(1e-9..=0.1).contains(&v)) {
+            return Err("setup_tolerance_mm must be finite and in 1e-9..=0.1".into());
+        }
+        let setup_tolerance_mm = setup_tolerance_mm.filter(|v| *v < settings.tolerance_mm);
         if !header.events.is_empty()
             || !valid_id(&settings.run_id)
             || !settings.tolerance_mm.is_finite()
@@ -513,6 +536,11 @@ impl IntentChecker {
             return Err("decoded initial position exceeds output tolerance".into());
         }
         let decoded = ProgramValidator::new(&decoded_header, Some(&settings.capabilities))?;
+        let setup_bytes = match setup_tolerance_mm {
+            Some(t) => serde_json::to_vec(&(header, &settings, t)),
+            None => serde_json::to_vec(&(header, &settings)),
+        }
+        .map_err(|e| e.to_string())?;
         let identity = Identity {
             program_id: header.id.clone(),
             revision: header.revision.clone(),
@@ -525,12 +553,7 @@ impl IntentChecker {
                 (false, true) => 6,
                 (false, false) => 5,
             },
-            header_setup_sha256: format!(
-                "{:x}",
-                Sha256::digest(
-                    serde_json::to_vec(&(header, &settings)).map_err(|e| e.to_string())?
-                )
-            ),
+            header_setup_sha256: format!("{:x}", Sha256::digest(setup_bytes)),
         };
         let normal_acceleration = settings.max_normal_accel_mm_s2.map(|limit_mm_s2| NormalAccelerationChecks {
             limit_mm_s2, source_feed_curves_checked: 0, decoded_feed_curves_checked: 0,
@@ -548,6 +571,7 @@ impl IntentChecker {
             settings,
             identity,
             source_tolerance: header.tolerance_mm,
+            setup_tolerance_mm,
             line: 0,
             finished: false,
             pending: Default::default(),
@@ -950,7 +974,7 @@ impl IntentChecker {
             (Event::Motion { motion: a }, []) => {
                 let point = self.decoded.summary.final_position_mm;
                 let bound = stationary_bound(&a.curve, [0., 1.], point, self.source_tolerance)?;
-                if bound > self.settings.tolerance_mm {
+                if bound > self.curve_tolerance(&a.curve) {
                     return Err(format!(
                         "event {index}: stationary output deviation {bound}mm exceeds output tolerance"
                     ));
@@ -1000,7 +1024,7 @@ impl IntentChecker {
                     ));
                 }
                 let bound = curve_difference(&a.curve, &b.curve, self.source_tolerance)?;
-                if bound > self.settings.tolerance_mm {
+                if bound > self.curve_tolerance(&a.curve) {
                     return Err(format!(
                         "event {}: decoded continuous deviation {bound}mm exceeds output tolerance",
                         index
@@ -1494,7 +1518,7 @@ impl IntentChecker {
                         &motion.curve,
                         start,
                         n,
-                        self.settings.tolerance_mm,
+                        self.curve_tolerance(&motion.curve),
                     )
                 })
                 .flatten();
@@ -1656,11 +1680,12 @@ impl IntentChecker {
                             next.source_tolerance,
                         )?
                     } else {
-                        crate::post_lowering::certify(
+                        crate::post_lowering::certify_with_limit(
                             motion,
                             *range,
                             decoded,
                             next.source_tolerance,
+                            next.setup_tolerance_mm,
                         )?
                     }
                 } else {
@@ -1671,9 +1696,10 @@ impl IntentChecker {
                         next.source_tolerance,
                     )?
                 };
-                if bound > next.settings.tolerance_mm {
+                let tolerance = next.curve_tolerance(&motion.curve);
+                if bound > tolerance {
                     return Err(format!(
-                        "source {} interval {range:?}: continuous lowering error {bound}mm exceeds output tolerance",
+                        "source {} interval {range:?}: continuous lowering error {bound}mm exceeds output tolerance {tolerance}mm; increase the controller precision or reduce chord_tolerance_mm",
                         motion.id
                     ));
                 }
@@ -1970,6 +1996,29 @@ mod normal_limit_tests {
             }
         }
     }
+    #[test]
+    fn circular_verification_tolerance_is_part_of_the_post_identity() {
+        let (checker, _, header) = fixture(None, false);
+        let identity = |setup| {
+            IntentChecker::begin_held_with_setup_tolerance(
+                &header,
+                checker.settings.clone(),
+                &["BEGIN".into()],
+                &[],
+                setup,
+            )
+            .unwrap()
+            .0
+            .identity
+            .header_setup_sha256
+        };
+        assert_eq!(
+            identity(None),
+            identity(Some(checker.settings.tolerance_mm))
+        );
+        assert_ne!(identity(Some(0.001)), identity(Some(0.002)));
+    }
+
     #[test]
     fn malformed_typed_limits_refuse_begin_and_none_is_omitted_from_settings() {
         let (checker, _, header) = fixture(Some(40.), false);

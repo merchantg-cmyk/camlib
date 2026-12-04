@@ -63,7 +63,7 @@ pub fn post_program(input: &str, cancel: &impl CancelSignal) -> Result<String, S
             &format!("{:x}", Sha256::digest(input.as_bytes()))[..32]
         )
     });
-    let (mut engine, first) = Engine::begin(
+    let (mut engine, first) = Engine::begin_with_setup_tolerance(
         &header,
         machine,
         parsed.lowering,

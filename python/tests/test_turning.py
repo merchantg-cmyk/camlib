@@ -360,7 +360,7 @@ class TurningTest(unittest.TestCase):
         #   at posting without lowering, and posts and reads back clean with
         #   LoweringOptions(native_arcs=True) (chord tolerance capped to 0.0005);
         # - at 2 decimals, plain word rounding itself exceeds 0.001 mm and the
-        #   read-back refuses it by name (never "check the insert's angles").
+        #   decoder refuses the written chord before stock replay.
         import math
 
         from test_drill_cycles import example
@@ -479,18 +479,35 @@ class TurningTest(unittest.TestCase):
         self.assertIn("setup's tolerance_mm (0.001 mm)", post_message)
         self.assertIn("LoweringOptions(native_arcs=True)", post_message)
         self.assertNotIn("in the program as it was read back", post_message)
-        # At 2 decimals, plain word rounding itself exceeds 0.001 mm: the
-        # read-back check refuses by name and never blames the insert's angles.
-        with self.assertRaises(Exception) as refused:
+        # The two-decimal chord already misses the arc. A straight facing
+        # pass below exercises the separate insert/part replay check.
+        with self.assertRaisesRegex(
+            camlib.SimulationError, r"continuous lowering error .* exceeds output tolerance 0\.001mm"
+        ):
             posted(tight, decimals=2)
-        message = str(refused.exception)
-        self.assertIn("into the part", message)
-        self.assertIn("in the program as it was read back", message)
-        self.assertIn("machine's tolerance_mm", message)
-        self.assertIn("setup's tolerance_mm (0.001)", message)
-        self.assertNotIn("insert's angles", message)
         # With a setup tolerance the posting fits in, the same program is released.
         self.assertTrue(posted(planned(2e-3)).text)
+
+    def test_coarse_straight_facing_pass_is_refused_by_stock_replay(self):
+        from dataclasses import replace
+
+        for units, decimals, step, excess in (("mm", 2, 0.01, 0.0045), ("inch", 4, 0.00254, 0.00115)):
+            with self.subTest(units=units):
+                z = 40 * step + excess
+                face = job(
+                    profile=((0, z, 0), (15, z, 0), (15, -40, 0)),
+                    operations=(camlib.TurnFace("face", "cnmg", z, feed_mm_rev=0.254, rpm=1000),),
+                ).plan()
+                machine = replace(lathe(face), output_units=units, decimals=decimals)
+                with self.assertRaises(camlib.SimulationError) as refused:
+                    text(face, machine)
+                message = str(refused.exception)
+                self.assertIn("insert would cut", message)
+                self.assertIn("in the program as it was read back", message)
+                self.assertIn("machine's tolerance_mm", message)
+                self.assertIn("setup's tolerance_mm (0.001)", message)
+                self.assertNotIn("insert's angles", message)
+                self.assertTrue(text(face, replace(machine, decimals=decimals + 2)))
 
     def test_linuxcnc_radius_mode_post(self):
         plan = job().plan()
@@ -586,12 +603,20 @@ class TurningTest(unittest.TestCase):
         # "differs"). A lead it writes exactly posts.
         import dataclasses
 
-        inch = dataclasses.replace(m, output_units='inch', decimals=4)
+        # Start the thread at the end of a bar already at major diameter.
+        # The lead word is then the first unrepresentable feature.
+        single = job(
+            stock=camlib.TurnStockSpec(-60, 0, 15),
+            profile=((0, 0, 0), (15, 0, 0), (15, -40, 0)),
+            tools=(camlib.TurnToolSetting(thread, 1, 1),),
+            operations=(camlib.TurnThread("thread", "thread60", 0, -18, 15, 2, 1.227, rpm=600),),
+        ).plan()
+        inch = dataclasses.replace(lathe(single, dialect), output_units='inch', decimals=4)
         with self.assertRaisesRegex(
             Exception,
             r"thread lead 2(\.0)? mm is written K0\.0787: .* 4 decimals \(inch\): the nearest is 1\.99898 mm",
         ):
-            text(plan, inch, lowering=camlib.LoweringOptions(native_arcs=True))
+            text(single, inch)
         # Without a declared threading code the post refuses.
         with self.assertRaisesRegex(Exception, "thread_synchronized"):
             text(
@@ -870,15 +895,8 @@ class TurningTest(unittest.TestCase):
                 camlib.TurnFinish("finish", "cnmg", feed_mm_rev=0.1016, **{'rpm': 1200, **css}),
             ),
         ).plan()
-        # Actual posted-stock replay refuses coarse output whose rounded
-        # finishing path reaches the part beyond its declared tolerance
-        # (0.001 mm). At 4 decimals in inches (0.00254 mm step, 0.00127 mm
-        # half-step), a metric corner arc cannot be written within 0.001 mm
-        # as G2/G3 (#464): it is refused at posting without lowering, while a
-        # 0.0015 mm setup with native_arcs lowering posts cleanly at 4
-        # decimals. The read-back refusal at 0.001 mm is shown on a diameter
-        # that rounds 0.00115 mm into the part at 4 decimals (X0.3940 for
-        # 10.00875 mm).
+        # The four-decimal inch step is 0.00254 mm. The corner cannot
+        # be written as a native arc within the 0.001 mm setup tolerance.
         with self.assertRaisesRegex(Exception, r"setup's tolerance_mm \(0\.001 mm\)"):
             text(inch, machine(linuxcnc, output_units="inch", decimals=4))
         inch_15 = job(
@@ -907,7 +925,9 @@ class TurningTest(unittest.TestCase):
                 camlib.TurnFinish("finish", "cnmg", feed_mm_rev=0.1016, **{'rpm': 1200, **css}),
             ),
         ).plan()
-        with self.assertRaisesRegex(camlib.SimulationError, "insert would cut"):
+        with self.assertRaisesRegex(
+            camlib.SimulationError, r"continuous lowering error .* exceeds output tolerance 0\.001mm"
+        ):
             text(
                 coarse,
                 machine(linuxcnc, output_units="inch", decimals=4),

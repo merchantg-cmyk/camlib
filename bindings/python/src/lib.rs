@@ -1948,12 +1948,13 @@ impl IntentSession {
     /// `held_json`: the decoder's reading of each initialization block, a
     /// JSON list of booleans (`Line.holds_axes`); omitted when it held none.
     #[new]
-    #[pyo3(signature=(header_json,settings_json,lines_json,held_json=None))]
+    #[pyo3(signature=(header_json,settings_json,lines_json,held_json=None,setup_tolerance_mm=None))]
     fn new(
         header_json: &str,
         settings_json: &str,
         lines_json: &str,
         held_json: Option<&str>,
+        setup_tolerance_mm: Option<f64>,
     ) -> PyResult<Self> {
         if [
             header_json.len(),
@@ -1977,9 +1978,14 @@ impl IntentSession {
             .transpose()
             .map_err(|e| PyValueError::new_err(e.to_string()))?
             .unwrap_or_default();
-        let (state, first) =
-            camlib::post_intent::IntentChecker::begin_held(&header, settings, &lines, &held)
-                .map_err(PyValueError::new_err)?;
+        let (state, first) = camlib::post_intent::IntentChecker::begin_held_with_setup_tolerance(
+            &header,
+            settings,
+            &lines,
+            &held,
+            setup_tolerance_mm,
+        )
+        .map_err(PyValueError::new_err)?;
         let initial =
             serde_json::to_vec(&first).map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Self { state, initial })
