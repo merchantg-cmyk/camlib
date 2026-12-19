@@ -20,8 +20,8 @@ try:
 except ImportError:  # pragma: no cover - CI installs CadQuery
     cq = None
 
-from camlib.operations import Project, RampEntry, Spiral, TraceArc, TracePath
-from camlib.simulation import Simulation, Update
+from camlib.operations import Morph, Parallel, Project, RampEntry, Spiral, TraceArc, TracePath
+from camlib.simulation import OperationUpdate, Simulation, StockSpec, Update
 
 if cq is not None:
     from support import dome_floor as part
@@ -260,6 +260,118 @@ class FitArcsLevelTest(unittest.TestCase):
         self.assertEqual(len(climbing), helices)
         # The whole operation: under 600 blocks where its lines alone were 8,600.
         self.assertLess(len(lines), 600)
+
+    def test_unfitted_chord_fallback_adds_no_moves_on_sloped_and_flat_surfaces(self) -> None:
+        """#23: keeping unfitted chords alongside fine chords means fit_arcs=True
+        never adds cut moves on passes where no arc or helix pays for the finer
+        chords (Spiral/Project on a ramp, Parallel on a flat plate), while
+        preserving arc fitting on level curved paths (Morph)."""
+        from camlib.tools import BallEndMill, HolderSection, ToolAssembly
+
+        def run_op(stock_cfg: dict, op: object) -> tuple[list[dict], dict]:
+            cuts: list[dict] = []
+            report: dict = {}
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                with Simulation(**dict(stock_cfg, operations=(op,))) as sim:
+                    for update in sim.run_operations():
+                        if isinstance(update, Update) and update.motion["kind"] == "cut":
+                            cuts.append(update.motion)
+                        elif isinstance(update, OperationUpdate) and update.report is not None:
+                            report = update.report
+            return cuts, report
+
+        tool = ToolAssembly(
+            "ball4",
+            BallEndMill("b4", diameter=4, flute_length=16, overall_length=60),
+            30,
+            70,
+            (HolderSection(30, 70, 4, 4),),
+        )
+        entry = RampEntry(angle_deg=10, min_length_mm=1)
+
+        # Sloped ramp: Z rises linearly from 2 mm at X=0 to 10 mm at X=40.
+        ramp_mesh = {
+            "version": 1,
+            "units": "mm",
+            "triangles": [
+                [[0.0, 0.0, 2.0], [40.0, 0.0, 10.0], [40.0, 40.0, 10.0]],
+                [[0.0, 0.0, 2.0], [40.0, 40.0, 10.0], [0.0, 40.0, 2.0]],
+            ],
+            "surface_error_mm": 0.0,
+            "source": {"model": "ramp", "revision": "1"},
+        }
+        ramp_cfg = dict(
+            stock=StockSpec(min_mm=(0.0, 0.0, 0.0), max_mm=(40.0, 40.0, 12.0)),
+            tools=(tool,),
+            revision="1",
+            initial_position_mm=(0.0, 0.0, 20.0),
+        )
+        sp_off = Spiral(
+            "s", tool, ramp_mesh, 0, 1.5, 20, (20.0, 20.0), outer_radius_mm=14.0, entry=entry, fit_arcs=False, **CUT
+        )
+        sp_on = Spiral(
+            "s", tool, ramp_mesh, 0, 1.5, 20, (20.0, 20.0), outer_radius_mm=14.0, entry=entry, fit_arcs=True, **CUT
+        )
+        sp_hel = Spiral(
+            "s",
+            tool,
+            ramp_mesh,
+            0,
+            1.5,
+            20,
+            (20.0, 20.0),
+            outer_radius_mm=14.0,
+            entry=entry,
+            fit_arcs=True,
+            fit_helices=True,
+            **CUT,
+        )
+        sp_off_cuts, _ = run_op(ramp_cfg, sp_off)
+        sp_on_cuts, _ = run_op(ramp_cfg, sp_on)
+        sp_hel_cuts, _ = run_op(ramp_cfg, sp_hel)
+        self.assertLessEqual(len(sp_on_cuts), len(sp_off_cuts))
+        self.assertLessEqual(len(sp_hel_cuts), len(sp_off_cuts))
+
+        circle = TracePath((30.0, 20.0), (TraceArc((20.0, 20.0), 180.0), TraceArc((20.0, 20.0), 180.0)))
+        pr_off = Project("p", tool, ramp_mesh, 0, 20, (circle,), entry=entry, fit_arcs=False, **CUT)
+        pr_on = Project("p", tool, ramp_mesh, 0, 20, (circle,), entry=entry, fit_arcs=True, **CUT)
+        pr_off_cuts, _ = run_op(ramp_cfg, pr_off)
+        pr_on_cuts, _ = run_op(ramp_cfg, pr_on)
+        self.assertLessEqual(len(pr_on_cuts), len(pr_off_cuts))
+
+        # Flat plate: Parallel adds no extra moves; Morph still fits arcs cleanly.
+        plate_mesh = {
+            "version": 1,
+            "units": "mm",
+            "triangles": [
+                [[0.0, 0.0, 5.0], [100.0, 0.0, 5.0], [100.0, 20.0, 5.0]],
+                [[0.0, 0.0, 5.0], [100.0, 20.0, 5.0], [0.0, 20.0, 5.0]],
+            ],
+            "surface_error_mm": 0.0,
+            "source": {"model": "plate", "revision": "1"},
+        }
+        plate_cfg = dict(
+            stock=StockSpec(min_mm=(0.0, 0.0, 0.0), max_mm=(100.0, 20.0, 10.0)),
+            tools=(tool,),
+            revision="1",
+            initial_position_mm=(0.0, 0.0, 20.0),
+        )
+        pa_off = Parallel("pa", tool, plate_mesh, 0, 2.0, 20, entry=entry, link_within_mm=0.0, fit_arcs=False, **CUT)
+        pa_on = Parallel("pa", tool, plate_mesh, 0, 2.0, 20, entry=entry, link_within_mm=0.0, fit_arcs=True, **CUT)
+        pa_off_cuts, _ = run_op(plate_cfg, pa_off)
+        pa_on_cuts, _ = run_op(plate_cfg, pa_on)
+        self.assertLessEqual(len(pa_on_cuts), len(pa_off_cuts))
+
+        a0 = math.radians(110)
+        from_arc = TracePath((50 + 33 * math.cos(a0), -30 + 33 * math.sin(a0)), (TraceArc((50, -30), -40.0),))
+        to_arc = TracePath((50 + 38 * math.cos(a0), -30 + 38 * math.sin(a0)), (TraceArc((50, -30), -40.0),))
+        mo_off = Morph("m", tool, plate_mesh, 0, 1.0, 20, from_arc, to_arc, entry=entry, fit_arcs=False, **CUT)
+        mo_on = Morph("m", tool, plate_mesh, 0, 1.0, 20, from_arc, to_arc, entry=entry, fit_arcs=True, **CUT)
+        mo_off_cuts, _ = run_op(plate_cfg, mo_off)
+        mo_on_cuts, mo_rep = run_op(plate_cfg, mo_on)
+        self.assertGreaterEqual(mo_rep.get("fitted_arcs", 0), 5)
+        self.assertLess(len(mo_on_cuts), 0.1 * len(mo_off_cuts))
 
 
 if __name__ == "__main__":

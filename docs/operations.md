@@ -2307,15 +2307,15 @@ one depth to within rounding (the heights of a pass lifted onto a level CAD
 face come out a few 1e-15 mm apart, and a level facet's own corners likewise;
 what they differ by is counted in the arc's band), and one arc takes up to
 128 chords: a circle projected on a flat top is three arcs (#23; it was 284
-lines, since the pattern is chorded four times finer to leave room for the
-arc). Where no arc fits, as on a sloping pass, that room goes to merging the
-finer chords again wherever the merged chord holds the path error, so the
-option costs few blocks there (3% more on a 40 mm dome; fewer than without
-it where part of the pass is level). Beside the part, where the ball rests
-on the machining base and on no face, level runs are fitted as well (#40):
-the ball cannot go below the base, so there is nothing more to bound a chord
-against (a spiral round a 60 x 50 mm block: 209 arcs there for 850 of its
-2,350 lines; the rest is where the ball rolls over the block's edge).
+lines). The unfitted (full path-error) chords are kept alongside the finer
+ones (`FINE_CHORD` = 3/16 of the path error), so on passes where no arc or
+helix pays for the finer chords—such as a sloping plane—the planner falls
+back to the unfitted chords and `fit_arcs=True` adds no blocks compared with
+`fit_arcs=False`. Beside the part, where the ball rests on the machining base
+and on no face, level runs are fitted as well (#40): the ball cannot go below
+the base, so there is nothing more to bound a chord against (a spiral round a
+60 x 50 mm block: 209 arcs there for 850 of its 2,350 lines; the rest is
+where the ball rolls over the block's edge).
 
 `fit_helices=True` (with `fit_arcs`, #40) also fits runs that climb: a turn of
 a spiral on a slope is cut as a helix, a G2/G3 block with a Z word, its
@@ -2323,12 +2323,12 @@ height linear in the angle about the arc's centre. What the run's own heights
 are off that line is counted in the arc's band with its distance from the
 run in plan, and each climbing chord is bounded against the part by its own
 contact, in pieces where one support does not reach its ends. A spiral over a
-20 mm dome on a 60 x 50 mm block, 0.5 mm pitch, posts in 530 blocks with it
-where its lines were 8,600 (240 helices on the dome). Two things decide how
+20 mm dome on a 60 x 50 mm block, 0.5 mm pitch, posts in 379 blocks with it
+where its lines were 8,418 (172 helices on the dome). Two things decide how
 much is fitted. The mesh: the ball's path follows the facets, and an arc may
 be half the path error (0.0025 mm by default) off its run, so on a mesh
 coarser than that the path wanders more than a helix can follow (the same
-dome meshed to 0.01 mm: 334 helices, and 3,600 of its 8,542 lines left);
+dome meshed to 0.01 mm: 266 helices, and 3,045 of its 8,279 lines left);
 give curved faces a mesh as fine as the arc's band if helices are wanted. And
 the controller: a helix whose climb is under the post's output resolution is
 refused at posting ("helix pitch collapses at output precision"), which is
@@ -2344,7 +2344,7 @@ than a quarter of the arc's band off the chord), and the fit and the proof
 are then the same as for the other patterns, in the row's plane. Where no
 arc fits the chords are merged again as far as the path error allows, so a
 row over a flat is still one line. Measured on a 60 x 50 mm block with a
-20 mm dome, 0.5 mm stepover: 9,365 chords to 547 arcs and 1,847 lines, the
+20 mm dome, 0.5 mm stepover: 9,365 chords to 405 arcs and 1,642 lines, the
 dome left as the lines left it (within 0.006 mm); posted, each arc is one
 `G2`/`G3` block in G18. Rows at `pass_angle_deg` lie in no machine plane and
 stay lines, as do rows under slope, rest or machining limits. To retain

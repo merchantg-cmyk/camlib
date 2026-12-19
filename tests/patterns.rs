@@ -684,3 +684,149 @@ fn spiral_turns_over_a_rim_that_is_the_stock_top_are_left_out() {
         .fold(0., f64::max);
     assert!(upper <= band, "upper bounds differ by {upper}, more than {band}");
 }
+
+/// #23: keeping unfitted (full path-error) chords alongside the fine
+/// (`FINE_CHORD`) chords means `fit_arcs=True` never adds cut moves on
+/// passes where no arc or helix pays for the finer chords (sloping roof
+/// for Spiral, Project, and Morph), while preserving arc fitting on level
+/// faces.
+#[test]
+fn fit_arcs_costs_no_moves_on_sloping_roof_for_spiral_project_and_morph() {
+    let m = fixture();
+    // Two sloping planes meeting at a ridge (X = 8, Z = 6; eaves Z = 2).
+    let (a, b, c, d, e, f) = (
+        [0., 0., 2.],
+        [8., 0., 6.],
+        [16., 0., 2.],
+        [16., 16., 2.],
+        [8., 16., 6.],
+        [0., 16., 2.],
+    );
+    let roof = camlib::surface::SurfaceMesh {
+        version: 1,
+        units: "mm".into(),
+        triangles: std::sync::Arc::new(vec![[a, b, e], [a, e, f], [b, c, d], [b, d, e]]),
+        surface_error_mm: 0.,
+        source: serde_json::json!({"model": "roof", "revision": "1"}),
+    };
+    let flat_top = camlib::surface::SurfaceMesh {
+        version: 1,
+        units: "mm".into(),
+        triangles: std::sync::Arc::new(vec![
+            [[0., 0., 6.], [16., 0., 6.], [16., 16., 6.]],
+            [[0., 0., 6.], [16., 16., 6.], [0., 16., 6.]],
+        ]),
+        surface_error_mm: 0.,
+        source: serde_json::json!({"model": "flat", "revision": "1"}),
+    };
+    let cut_count = |motions: &[Motion]| motions.iter().filter(|m| m.kind == MoveKind::Cut).count();
+
+    // 1. Spiral on the sloping roof: neither fit_arcs nor fit_helices adds moves.
+    let mut spiral = operation(
+        &m,
+        FinishPattern::Spiral {
+            center_mm: [8., 8.],
+            inner_radius_mm: 0.,
+            outer_radius_mm: Some(7.),
+            outward: false,
+            clockwise: false,
+        },
+    );
+    spiral.surface = roof.clone();
+    spiral.stepover_mm = 1.0;
+    let (sp_off, _, _) = run_on_block(&m, spiral.clone(), 8.);
+    let (sp_on, _, _) = run_on_block(
+        &m,
+        ParallelOperation { fit_arcs: true, ..spiral.clone() },
+        8.,
+    );
+    let (sp_hel, _, _) = run_on_block(
+        &m,
+        ParallelOperation { fit_arcs: true, fit_helices: true, ..spiral },
+        8.,
+    );
+    assert!(
+        cut_count(&sp_on) <= cut_count(&sp_off),
+        "spiral fit_arcs added moves on roof: {} > {}",
+        cut_count(&sp_on),
+        cut_count(&sp_off),
+    );
+    assert!(
+        cut_count(&sp_hel) <= cut_count(&sp_off),
+        "spiral fit_helices added moves on roof: {} > {}",
+        cut_count(&sp_hel),
+        cut_count(&sp_off),
+    );
+
+    // 2. Project a circle onto the sloping roof (no arcs -> no extra moves)
+    //    and onto a flat top (arcs fitted -> drastic reduction).
+    let circle = TracePath {
+        start_mm: [12., 8.],
+        segments: vec![
+            TraceSegment::Arc { center_mm: [8., 8.], sweep_rad: PI },
+            TraceSegment::Arc { center_mm: [8., 8.], sweep_rad: PI },
+        ],
+    };
+    let mut project = operation(&m, FinishPattern::Project { paths: vec![circle] });
+    project.surface = roof.clone();
+    let (pr_off, _, _) = run_on_block(&m, project.clone(), 8.);
+    let (pr_on, _, _) = run_on_block(
+        &m,
+        ParallelOperation { fit_arcs: true, ..project.clone() },
+        8.,
+    );
+    assert!(
+        cut_count(&pr_on) <= cut_count(&pr_off),
+        "project fit_arcs added moves on roof: {} > {}",
+        cut_count(&pr_on),
+        cut_count(&pr_off),
+    );
+    project.surface = flat_top;
+    let (fl_off, _, _) = run_on_block(&m, project.clone(), 8.);
+    let (fl_on, fl_report, _) = run_on_block(
+        &m,
+        ParallelOperation { fit_arcs: true, ..project },
+        8.,
+    );
+    assert!(fl_report["fitted_arcs"].as_u64().unwrap_or(0) >= 2, "{fl_report}");
+    assert!(
+        cut_count(&fl_on) * 5 < cut_count(&fl_off),
+        "flat circle did not collapse to arcs: {} vs {}",
+        cut_count(&fl_on),
+        cut_count(&fl_off),
+    );
+
+    // 3. Morph between two curved arcs on the sloping roof: no extra moves.
+    let from = TracePath {
+        start_mm: [3., 3.],
+        segments: vec![TraceSegment::Arc { center_mm: [8., 3.], sweep_rad: PI }],
+    };
+    let to = TracePath {
+        start_mm: [3., 11.],
+        segments: vec![TraceSegment::Arc { center_mm: [8., 11.], sweep_rad: PI }],
+    };
+    let mut morph = operation(
+        &m,
+        FinishPattern::Morph {
+            from,
+            to,
+            skip_crowded_passes: false,
+            start_side: None,
+            end_side: None,
+        },
+    );
+    morph.surface = roof;
+    morph.stepover_mm = 2.0;
+    let (mo_off, _, _) = run_on_block(&m, morph.clone(), 8.);
+    let (mo_on, _, _) = run_on_block(
+        &m,
+        ParallelOperation { fit_arcs: true, ..morph },
+        8.,
+    );
+    assert!(
+        cut_count(&mo_on) <= cut_count(&mo_off),
+        "morph fit_arcs added moves on roof: {} > {}",
+        cut_count(&mo_on),
+        cut_count(&mo_off),
+    );
+}
