@@ -3,6 +3,7 @@
 //! strategies of commercial CAM). Each pattern yields XY polylines; the
 //! surface finishing plan lifts every vertex onto the protected surface and
 //! certifies every chord between them (path error and continuous clearance).
+use crate::motion::MIN_LINE_MM;
 use crate::trace::{TracePath, TraceSegment};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, TAU};
@@ -156,6 +157,164 @@ fn arc_step(radius: f64, sagitta: f64) -> f64 {
     }
 }
 
+/// The curve a pattern polyline was chorded from, chorded again finer
+/// (`fit_arcs`, #23): the same curve from the same start to the same end.
+/// The two are one pass chorded twice, so no finer pass is ever matched up
+/// with a coarser one: `locate` says which stretch of the curve is cut, and
+/// `stretch` gives that stretch in the finer chords.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Finer {
+    pub points: Vec<[f64; 2]>,
+    /// Where each point is along the coarser polyline: the number of the
+    /// vertex before it plus the part of that vertex's chord up to it.
+    pub at: Vec<f64>,
+}
+impl Finer {
+    /// The same curve run the other way; its coarser polyline has
+    /// `vertices` vertices.
+    fn reversed(mut self, vertices: usize) -> Self {
+        let last = vertices.saturating_sub(1) as f64;
+        self.points.reverse();
+        self.at.reverse();
+        for at in &mut self.at {
+            *at = last - *at;
+        }
+        self
+    }
+    /// The point of the finer polyline at a place along the coarser one.
+    fn place(&self, at: f64) -> [f64; 2] {
+        let last = self.points.len() - 1;
+        let k = self.at.partition_point(|&a| a <= at).clamp(1, last);
+        let (a, b) = (self.points[k - 1], self.points[k]);
+        let (from, to) = (self.at[k - 1], self.at[k]);
+        let t = if to > from {
+            ((at - from) / (to - from)).clamp(0., 1.)
+        } else {
+            1.
+        };
+        if t == 1. {
+            b
+        } else {
+            [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
+        }
+    }
+    /// The finer polyline between two places along the coarser one.
+    ///
+    /// `bounds`: the rectangle the coarser passes were clipped to. The curve
+    /// bulges past its chord by up to the path error, so an end that was
+    /// clipped can lie as much outside it; such an end is drawn back along
+    /// the curve to the rectangle, no farther than the clipped chord goes.
+    pub fn stretch(
+        &self,
+        from: f64,
+        to: f64,
+        bounds: Option<([f64; 2], [f64; 2])>,
+    ) -> Vec<[f64; 2]> {
+        let first = self.at.partition_point(|&a| a <= from);
+        let last = self.at.partition_point(|&a| a < to).max(first);
+        let mut run = Vec::with_capacity(last - first + 2);
+        run.push((from, self.place(from)));
+        run.extend((first..last).map(|k| (self.at[k], self.points[k])));
+        run.push((to, self.place(to)));
+        let mut kept = 0..run.len();
+        if let Some((lo, hi)) = bounds {
+            let inside = |p: [f64; 2]| (0..2).all(|k| p[k] >= lo[k] && p[k] <= hi[k]);
+            // Where the way from `a` (inside) to `b` (outside) leaves.
+            let edge = |a: [f64; 2], b: [f64; 2]| {
+                let mut t = 1f64;
+                for k in 0..2 {
+                    if b[k] < lo[k] {
+                        t = t.min((lo[k] - a[k]) / (b[k] - a[k]));
+                    } else if b[k] > hi[k] {
+                        t = t.min((hi[k] - a[k]) / (b[k] - a[k]));
+                    }
+                }
+                [0, 1].map(|k| (a[k] + t * (b[k] - a[k])).clamp(lo[k], hi[k]))
+            };
+            while kept.len() > 1 && !inside(run[kept.start].1) {
+                let (at, next) = run[kept.start + 1];
+                if at > from.ceil() {
+                    break;
+                }
+                if inside(next) {
+                    run[kept.start].1 = edge(next, run[kept.start].1);
+                    break;
+                }
+                kept.start += 1;
+            }
+            while kept.len() > 1 && !inside(run[kept.end - 1].1) {
+                let (at, before) = run[kept.end - 2];
+                if at < to.floor() {
+                    break;
+                }
+                if inside(before) {
+                    run[kept.end - 1].1 = edge(before, run[kept.end - 1].1);
+                    break;
+                }
+                kept.end -= 1;
+            }
+        }
+        let mut points: Vec<[f64; 2]> = Vec::with_capacity(kept.len());
+        for &(_, p) in &run[kept] {
+            push_apart(&mut points, p);
+        }
+        points
+    }
+}
+
+/// A curve's points, and the same curve in finer chords where asked for.
+pub(crate) type Chorded = (Vec<[f64; 2]>, Option<Finer>);
+
+/// Add a point unless it is the last one again, to within what is no move.
+pub(crate) fn push_apart(points: &mut Vec<[f64; 2]>, p: [f64; 2]) {
+    let apart = |q: &[f64; 2]| metallic::hypot(p[0] - q[0], p[1] - q[1]) >= MIN_LINE_MM;
+    if points.last().is_none_or(apart) {
+        points.push(p);
+    }
+}
+
+/// Which stretch of `curve` the pass is, at or after `from` (a place along
+/// it, as `Finer::at` counts): `clip` and `air_runs` keep a pattern's order
+/// and direction, and only cut its chords, so a pass is a run of the
+/// curve's own vertices, the same to the bit, between two points on its
+/// chords. None where the pass is not that.
+pub(crate) fn locate(pass: &[[f64; 2]], curve: &[[f64; 2]], from: f64) -> Option<(f64, f64)> {
+    // The part of the way from `a` to `b` a point on that chord is.
+    let along = |p: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let v = [p[0] - a[0], p[1] - a[1]];
+        let ll = d[0] * d[0] + d[1] * d[1];
+        let t = if ll > 0. {
+            ((v[0] * d[0] + v[1] * d[1]) / ll).clamp(0., 1.)
+        } else {
+            0.
+        };
+        (metallic::hypot(v[0] - t * d[0], v[1] - t * d[1]) <= 1e-9).then_some(t)
+    };
+    let chords = pass.len().checked_sub(1).filter(|&n| n > 0)?;
+    let start = from.max(0.) as usize;
+    for first in start.. {
+        // The chords of the curve the pass starts and ends on.
+        let last = first + chords - 1;
+        if last + 1 >= curve.len() {
+            return None;
+        }
+        if pass[1..chords] != curve[first + 1..=last] {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (
+            along(pass[0], curve[first], curve[first + 1]),
+            along(pass[chords], curve[last], curve[last + 1]),
+        ) {
+            let (a, b) = (first as f64 + a, last as f64 + b);
+            if a >= from - 1e-9 && b > a {
+                return Some((a, b));
+            }
+        }
+    }
+    None
+}
+
 fn check_points(count: f64, what: &str) -> Result<(), String> {
     if !count.is_finite() || count > u32::MAX as f64 {
         return Err(format!("{what} needs too many vertices ({count:.0})"));
@@ -186,6 +345,53 @@ pub(crate) fn reach(center: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> f64 {
         .fold(0., f64::max)
 }
 
+/// A spiral's points from their radii and angles, the angles growing from 0.
+///
+/// These vertices are clipped and swept into stock. Even a last-bit host
+/// trig difference can change a clipped endpoint (#353).
+fn place_turns(turns: &mut [[f64; 2]], center: [f64; 2], clockwise: bool) {
+    let sign = if clockwise { -1. } else { 1. };
+    for turn in turns {
+        let [r, theta] = *turn;
+        let (sin, cos) = metallic::sincos(sign * theta);
+        *turn = [center[0] + r * cos, center[1] + r * sin];
+    }
+}
+
+/// The spiral through `turns` (radii and growing angles, the radius linear
+/// in the angle between them) chorded within `sagitta`: its own radii and
+/// angles, and where each is along `turns`.
+fn finer_turns(turns: &[[f64; 2]], sagitta: f64) -> Result<Finer, String> {
+    let ([mut r, mut theta], [outer, total]) = (turns[0], turns[turns.len() - 1]);
+    let max_points = ((total - theta) / arc_step(outer, sagitta)).ceil() + 2.;
+    // Each point has its place along the coarser turns too.
+    check_points(1.5 * max_points, "spiral pattern")?;
+    let max_points = max_points as usize;
+    let mut points = Vec::with_capacity(max_points);
+    let mut at = Vec::with_capacity(max_points);
+    push_spiral_point(&mut points, [r, theta], max_points)?;
+    at.push(0.);
+    let mut k = 0;
+    while theta < total {
+        theta = (theta + arc_step(r, sagitta)).min(total);
+        while k + 2 < turns.len() && turns[k + 1][1] <= theta {
+            k += 1;
+        }
+        let ([r0, from], [r1, to]) = (turns[k], turns[k + 1]);
+        let t = if theta < to {
+            (theta - from) / (to - from)
+        } else {
+            1.
+        };
+        r = if t == 1. { r1 } else { r0 + t * (r1 - r0) };
+        push_spiral_point(&mut points, [r, theta], max_points)?;
+        at.push(k as f64 + t);
+    }
+    Ok(Finer { points, at })
+}
+
+/// `finer`: also the same spiral chorded within that sagitta.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spiral(
     center: [f64; 2],
     inner: f64,
@@ -194,7 +400,8 @@ pub(crate) fn spiral(
     outward: bool,
     clockwise: bool,
     sagitta: f64,
-) -> Result<Vec<[f64; 2]>, String> {
+    finer: Option<f64>,
+) -> Result<Chorded, String> {
     let turns = (outer - inner) / pitch;
     let total = TAU * turns;
     // Every angular increment is at least the outer radius's step. Bound the
@@ -202,14 +409,7 @@ pub(crate) fn spiral(
     let max_points = (total / arc_step(outer, sagitta)).ceil() + 2.;
     check_points(max_points, "spiral pattern")?;
     let max_points = max_points as usize;
-    let sign = if clockwise { -1. } else { 1. };
-    let point = |theta: f64| {
-        let r = inner + pitch * theta / TAU;
-        // These vertices are clipped and swept into stock. Even a last-bit
-        // host trig difference can change a clipped endpoint (#353).
-        let (sin, cos) = metallic::sincos(sign * theta);
-        [center[0] + r * cos, center[1] + r * sin]
-    };
+    let point = |theta: f64| [inner + pitch * theta / TAU, theta];
     let mut points = Vec::with_capacity(max_points);
     push_spiral_point(&mut points, point(0.), max_points)?;
     let mut theta = 0.;
@@ -220,10 +420,27 @@ pub(crate) fn spiral(
         // Never let Vec grow beyond the allocation that passed the preflight.
         push_spiral_point(&mut points, point(theta), max_points)?;
     }
+    let finer = finer.map(|s| finer_turns(&points, s)).transpose()?;
+    Ok(placed_spiral(points, finer, center, outward, clockwise))
+}
+
+/// A spiral's turns, and its finer ones, as points in the order they are cut.
+fn placed_spiral(
+    mut points: Vec<[f64; 2]>,
+    mut finer: Option<Finer>,
+    center: [f64; 2],
+    outward: bool,
+    clockwise: bool,
+) -> Chorded {
+    place_turns(&mut points, center, clockwise);
+    if let Some(finer) = &mut finer {
+        place_turns(&mut finer.points, center, clockwise);
+    }
     if !outward {
         points.reverse();
+        finer = finer.map(|f| f.reversed(points.len()));
     }
-    Ok(points)
+    (points, finer)
 }
 
 pub(crate) fn radial(
@@ -375,8 +592,9 @@ fn polar_facets(
 /// one turn to the next (at most a `pitch`, so at most two rings) was
 /// advanced at no more than the least cosine of the rings it crosses.
 ///
-/// Returns the points and the least pitch used. A surface so steep along
-/// the radius that the pitch falls to `guard` is refused.
+/// Returns the points, the same turns chorded within the sagitta `finer`
+/// (where given) and the least pitch used. A surface so steep along the
+/// radius that the pitch falls to `guard` is refused.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spiral_sloped(
     center: [f64; 2],
@@ -386,11 +604,12 @@ pub(crate) fn spiral_sloped(
     outward: bool,
     clockwise: bool,
     sagitta: f64,
+    finer: Option<f64>,
     triangles: &[[[f64; 3]; 3]],
     reach: f64,
     guard: f64,
     cancel: &impl crate::stock::CancelSignal,
-) -> Result<(Vec<[f64; 2]>, f64), String> {
+) -> Result<(Chorded, f64), String> {
     let rings = (((outer - inner) / pitch).ceil() as usize).clamp(1, 4096);
     let width = (outer - inner) / rings as f64;
     let facets = polar_facets(
@@ -443,14 +662,9 @@ pub(crate) fn spiral_sloped(
     let max_points = (TAU * (outer - inner) / least / arc_step(outer, sagitta)).ceil() + 2.;
     check_points(max_points, "spiral pattern")?;
     let max_points = max_points as usize;
-    let sign = if clockwise { -1. } else { 1. };
-    let point = |r: f64, theta: f64| {
-        let (sin, cos) = metallic::sincos(sign * theta);
-        [center[0] + r * cos, center[1] + r * sin]
-    };
     let mut points = vec![];
     let (mut r, mut theta) = (inner, 0f64);
-    push_spiral_point(&mut points, point(r, theta), max_points)?;
+    push_spiral_point(&mut points, [r, theta], max_points)?;
     while r < outer {
         if points.len() % 4096 == 0 && cancel.is_cancelled() {
             return Err("spiral planning cancelled".into());
@@ -465,12 +679,11 @@ pub(crate) fn spiral_sloped(
             theta += step;
             r += advance;
         }
-        push_spiral_point(&mut points, point(r, theta), max_points)?;
+        push_spiral_point(&mut points, [r, theta], max_points)?;
     }
-    if !outward {
-        points.reverse();
-    }
-    Ok((points, least))
+    let finer = finer.map(|s| finer_turns(&points, s)).transpose()?;
+    let placed = placed_spiral(points, finer, center, outward, clockwise);
+    Ok((placed, least))
 }
 
 /// The ratio of the radii the spokes of `radial_bounded` start and end on:
@@ -733,14 +946,23 @@ pub(crate) fn radial_bounded(
     Ok((vec![path], made))
 }
 
-/// Flatten one path to XY vertices; arcs within `sagitta`.
+/// Flatten one path to XY vertices; arcs within `sagitta`. `finer`: also the
+/// same path with its arcs within that sagitta.
 pub(crate) fn flatten(
     path: &TracePath,
     index: usize,
     sagitta: f64,
+    finer: Option<f64>,
     guard: f64,
-) -> Result<Vec<[f64; 2]>, String> {
+) -> Result<Chorded, String> {
     let mut points = vec![path.start_mm];
+    let mut finer = finer.map(|sagitta| {
+        let start = Finer {
+            points: vec![path.start_mm],
+            at: vec![0.],
+        };
+        (sagitta, start)
+    });
     let mut at = path.start_mm;
     if !at.iter().all(|v| v.is_finite()) {
         return Err(format!("path {index}: start must be finite"));
@@ -759,6 +981,10 @@ pub(crate) fn flatten(
                     ));
                 }
                 points.push(end_mm);
+                if let Some((_, finer)) = &mut finer {
+                    finer.points.push(end_mm);
+                    finer.at.push((points.len() - 1) as f64);
+                }
                 at = end_mm;
             }
             TraceSegment::Arc {
@@ -779,18 +1005,31 @@ pub(crate) fn flatten(
                 let count = (sweep_rad.abs() / arc_step(radius, sagitta)).ceil();
                 check_points(count, "projected arc")?;
                 let start = metallic::atan2(at[1] - center_mm[1], at[0] - center_mm[0]);
-                for k in 1..=count as usize {
+                let point = |k: usize, count: f64| {
                     let angle = start + sweep_rad * k as f64 / count;
-                    points.push([
+                    [
                         center_mm[0] + radius * metallic::cos(angle),
                         center_mm[1] + radius * metallic::sin(angle),
-                    ]);
-                }
+                    ]
+                };
+                let before = (points.len() - 1) as f64;
+                points.extend((1..=count as usize).map(|k| point(k, count)));
                 at = *points.last().unwrap();
+                if let Some((sagitta, finer)) = &mut finer {
+                    let fine = (sweep_rad.abs() / arc_step(radius, *sagitta)).ceil();
+                    // Each point has its place along the coarser arc too.
+                    check_points(1.5 * fine, "projected arc")?;
+                    for k in 1..fine as usize {
+                        finer.points.push(point(k, fine));
+                        finer.at.push(before + k as f64 * count / fine);
+                    }
+                    finer.points.push(at);
+                    finer.at.push(before + count);
+                }
             }
         }
     }
-    Ok(points)
+    Ok((points, finer.map(|(_, finer)| finer)))
 }
 
 /// The ball's centre resting on the part over a point, and its unit
@@ -799,6 +1038,11 @@ pub(crate) type Touch<'a> = &'a mut dyn FnMut([f64; 2]) -> Result<([f64; 3], [f6
 pub(crate) type Curves = Vec<Vec<[f64; 2]>>;
 /// The two side curves of a morph with four boundaries.
 pub(crate) type Sides<'a> = (&'a [[f64; 2]], &'a [[f64; 2]]);
+/// The same, each turned to run from the first path to the second.
+type SideCurves = (Vec<[f64; 2]>, Vec<[f64; 2]>);
+type Path<'a> = &'a [[f64; 2]];
+/// A morph's two paths and its side curves in finer chords.
+pub(crate) type FinerPaths<'a> = (Path<'a>, Path<'a>, Option<Sides<'a>>);
 /// A contact normal turning by more than this (radians) between two
 /// samples of a cross line is a jump of the ball to another face.
 const MORPH_JUMP: f64 = 0.25;
@@ -845,6 +1089,14 @@ pub(crate) struct Morphed {
 /// second path where the count of passes is not a power of two. The paths
 /// themselves are always cut whole. Stretches less than two stepovers long
 /// between kept ones are kept.
+///
+/// `finer`: the same paths and sides in finer chords. The second list of
+/// passes is then the same passes blended from those: the same fractions,
+/// cross lines and stretches kept, point for point, so that either chording
+/// of a pass can be cut beside either chording of the next. (Blended on
+/// their own, the finer paths can be a hair closer together than the
+/// coarser ones and take a pass less, all of them elsewhere, #23.) Empty
+/// without it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn morph(
     a: &[[f64; 2]],
@@ -852,12 +1104,13 @@ pub(crate) fn morph(
     stepover: f64,
     spacing: f64,
     sides: Option<Sides<'_>>,
+    finer: Option<FinerPaths<'_>>,
     mut touch: Option<Touch<'_>>,
     reach: f64,
     thin: bool,
     guard: f64,
     cancel: &impl crate::stock::CancelSignal,
-) -> Result<(Curves, Morphed), String> {
+) -> Result<(Curves, Curves, Morphed), String> {
     let length = |p: &[[f64; 2]]| {
         p.windows(2)
             .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
@@ -918,33 +1171,42 @@ pub(crate) fn morph(
     // joins the paths' starts, the second their ends. Either may be given
     // running the other way.
     let d2 = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
-    let sides = match sides {
-        None => None,
-        Some((first, second)) => {
-            let mut turned = vec![];
-            for (name, side, from, to) in [
-                ("start_side_path", first, ra[0], rb[0]),
-                ("end_side_path", second, ra[n], rb[n]),
-            ] {
-                let (head, tail) = (side[0], side[side.len() - 1]);
-                let mut side = side.to_vec();
-                if d2(head, from) > guard || d2(tail, to) > guard {
-                    side.reverse();
-                    if d2(tail, from) > guard || d2(head, to) > guard {
-                        return Err(format!(
-                            "invalid morph parameters: {name} must join the two paths' {}: it runs from {head:?} to {tail:?}, and they are at {from:?} (from_path) and {to:?} (to_path)",
-                            if name == "start_side_path" {
-                                "starts"
-                            } else {
-                                "ends"
-                            },
-                        ));
-                    }
+    let turned = |sides: Option<Sides<'_>>, ra: Path<'_>, rb: Path<'_>| {
+        let Some((first, second)) = sides else {
+            return Ok(None);
+        };
+        let mut turned = vec![];
+        for (name, side, from, to) in [
+            ("start_side_path", first, ra[0], rb[0]),
+            ("end_side_path", second, ra[n], rb[n]),
+        ] {
+            let (head, tail) = (side[0], side[side.len() - 1]);
+            let mut side = side.to_vec();
+            if d2(head, from) > guard || d2(tail, to) > guard {
+                side.reverse();
+                if d2(tail, from) > guard || d2(head, to) > guard {
+                    return Err(format!(
+                        "invalid morph parameters: {name} must join the two paths' {}: it runs from {head:?} to {tail:?}, and they are at {from:?} (from_path) and {to:?} (to_path)",
+                        if name == "start_side_path" {
+                            "starts"
+                        } else {
+                            "ends"
+                        },
+                    ));
                 }
-                turned.push(side);
             }
-            let second = turned.pop().unwrap();
-            Some((turned.pop().unwrap(), second))
+            turned.push(side);
+        }
+        let second = turned.pop().unwrap();
+        Ok(Some((turned.pop().unwrap(), second)))
+    };
+    let sides = turned(sides, &ra, &rb)?;
+    let fine = match finer {
+        None => None,
+        Some((a, b, sides)) => {
+            let (ra, rb) = (resample(a), resample(b));
+            let sides = turned(sides, &ra, &rb)?;
+            Some((ra, rb, sides))
         }
     };
     let widest = width
@@ -961,12 +1223,12 @@ pub(crate) fn morph(
     // weighted by how near the cross line is to that side. A pass (one `s`)
     // then starts on the first side curve and ends on the second, and the
     // passes at 0 and 1 are the two paths.
-    let at = |j: usize, s: f64| {
+    let blend = |ra: Path<'_>, rb: Path<'_>, sides: &Option<SideCurves>, j: usize, s: f64| {
         let mut point = [
             ra[j][0] + s * (rb[j][0] - ra[j][0]),
             ra[j][1] + s * (rb[j][1] - ra[j][1]),
         ];
-        if let Some((c, d)) = &sides {
+        if let Some((c, d)) = sides {
             let u = j as f64 / n as f64;
             let (pc, pd) = (along(c, s), along(d, s));
             for k in 0..2 {
@@ -976,6 +1238,7 @@ pub(crate) fn morph(
         }
         point
     };
+    let at = |j: usize, s: f64| blend(&ra, &rb, &sides, j, s);
     // Distance along each cross line from the first path, at `steps + 1`
     // evenly spaced fractions: along the part (slope-aware) or, with side
     // curves, seen from above along the curved cross line.
@@ -1132,6 +1395,7 @@ pub(crate) fn morph(
         ..Morphed::default()
     };
     let mut out = vec![];
+    let mut out_fine = vec![];
     // Kept stretches no closer than this many points are kept as one.
     let bridge = (2. * stepover / (length(a).max(length(b)) / n as f64)).ceil() as usize;
     for (k, &s) in levels.iter().enumerate() {
@@ -1169,15 +1433,19 @@ pub(crate) fn morph(
             }
         }
         let mut runs: Vec<Vec<[f64; 2]>> = vec![];
+        let mut fine_runs: Vec<Vec<[f64; 2]>> = vec![];
         let mut j = 0;
         while j <= n {
             let start = j;
             while j <= n && keep[j] == keep[start] {
                 j += 1;
             }
-            let points: Vec<[f64; 2]> = (start..j).map(|i| at(i, s)).collect();
             if keep[start] {
-                runs.push(points);
+                runs.push((start..j).map(|i| at(i, s)).collect());
+                if let Some((ra, rb, sides)) = &fine {
+                    let points = (start..j).map(|i| blend(ra, rb, sides, i, s));
+                    fine_runs.push(points.collect());
+                }
             } else {
                 // With the step on to the kept point either side.
                 let from = start.saturating_sub(1);
@@ -1192,14 +1460,17 @@ pub(crate) fn morph(
             }
         }
         if k % 2 == 1 {
-            runs.reverse();
-            for run in &mut runs {
-                run.reverse();
+            for runs in [&mut runs, &mut fine_runs] {
+                runs.reverse();
+                for run in runs {
+                    run.reverse();
+                }
             }
         }
         out.extend(runs);
+        out_fine.extend(fine_runs);
     }
-    Ok((out, made))
+    Ok((out, out_fine, made))
 }
 /// Clip a polyline to the rectangle `lo..hi`; each visible run is one pass.
 pub(crate) fn clip(points: &[[f64; 2]], lo: [f64; 2], hi: [f64; 2]) -> Vec<Vec<[f64; 2]>> {
@@ -1273,6 +1544,89 @@ pub(crate) fn clip(points: &[[f64; 2]], lo: [f64; 2], hi: [f64; 2]) -> Vec<Vec<[
 mod tests {
     use super::*;
 
+    // A pattern as it is chorded without `fit_arcs`.
+    fn spiral(
+        center: [f64; 2],
+        inner: f64,
+        outer: f64,
+        pitch: f64,
+        outward: bool,
+        clockwise: bool,
+        sagitta: f64,
+    ) -> Result<Vec<[f64; 2]>, String> {
+        super::spiral(
+            center,
+            inner,
+            outer,
+            pitch,
+            outward,
+            clockwise,
+            sagitta,
+            None,
+        )
+        .map(|(points, _)| points)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spiral_sloped(
+        center: [f64; 2],
+        inner: f64,
+        outer: f64,
+        pitch: f64,
+        outward: bool,
+        clockwise: bool,
+        sagitta: f64,
+        triangles: &[[[f64; 3]; 3]],
+        reach: f64,
+        guard: f64,
+        cancel: &impl crate::stock::CancelSignal,
+    ) -> Result<(Vec<[f64; 2]>, f64), String> {
+        super::spiral_sloped(
+            center,
+            inner,
+            outer,
+            pitch,
+            outward,
+            clockwise,
+            sagitta,
+            None,
+            triangles,
+            reach,
+            guard,
+            cancel,
+        )
+        .map(|((points, _), least)| (points, least))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn morph(
+        a: &[[f64; 2]],
+        b: &[[f64; 2]],
+        stepover: f64,
+        spacing: f64,
+        sides: Option<Sides<'_>>,
+        touch: Option<Touch<'_>>,
+        reach: f64,
+        thin: bool,
+        guard: f64,
+        cancel: &impl crate::stock::CancelSignal,
+    ) -> Result<(Curves, Morphed), String> {
+        super::morph(
+            a,
+            b,
+            stepover,
+            spacing,
+            sides,
+            None,
+            touch,
+            reach,
+            thin,
+            guard,
+            cancel,
+        )
+        .map(|(passes, _, made)| (passes, made))
+    }
+
     #[test]
     fn pattern_reach_and_chord_step_match_high_precision_geometry() {
         // Correctly rounded hypot and acos, evaluated at 100 decimal digits.
@@ -1281,6 +1635,182 @@ mod tests {
             1.6206868959516743
         );
         assert_eq!(arc_step(6., 0.0068359375), 0.09547939359692625);
+    }
+
+    /// Radius 10 about the origin, one coarse chord from 0 to 30 degrees and
+    /// three finer ones of 10 degrees: a third of the coarse chord each.
+    fn thirty_degrees() -> Finer {
+        let on = |deg: f64| [10. * deg.to_radians().cos(), 10. * deg.to_radians().sin()];
+        Finer {
+            points: vec![on(0.), on(10.), on(20.), on(30.)],
+            at: vec![0., 1. / 3., 2. / 3., 1.],
+        }
+    }
+
+    #[test]
+    fn a_stretch_of_the_finer_chords_ends_where_it_is_asked_or_at_the_edge() {
+        let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-5;
+        let finer = thirty_degrees();
+        assert_eq!(finer.stretch(0., 1., None), finer.points);
+        // Half way: the middle of the chord from 10 to 20 degrees, at 15
+        // degrees and 10 cos 5 = 9.96195 from the centre: (9.62250, 2.57834).
+        let half = finer.stretch(0.5, 1., None);
+        assert_eq!(half.len(), 3);
+        assert!(near(half[0], [9.62250, 2.57834]), "{half:?}");
+        assert_eq!(half[1..], finer.points[2..]);
+        // Clipped at the X of the coarse chord's middle, 10 (1 + cos 30) / 2
+        // = 9.33013: the half way point is outside, and so is the point at
+        // 20 degrees (9.39693, 3.42020). From (8.66025, 5) at 30 degrees the
+        // last chord leaves at (9.33013 - 8.66025) / (9.39693 - 8.66025) =
+        // 0.90932 of the way to it: Y 5 - 0.90932 x 1.57980 = 3.56346.
+        let bounds = Some(([-20., -20.], [9.33013, 20.]));
+        let edge = finer.stretch(0.5, 1., bounds);
+        assert_eq!(edge.len(), 2);
+        assert!(near(edge[0], [9.33013, 3.56346]), "{edge:?}");
+        assert_eq!(edge[1], finer.points[3]);
+        // The same at a pass's end, the curve run the other way.
+        let mut back = finer.reversed(2).stretch(0., 0.5, bounds);
+        back.reverse();
+        assert_eq!(back.len(), 2);
+        assert!(near(back[0], edge[0]) && near(back[1], edge[1]), "{back:?}");
+    }
+
+    #[test]
+    fn a_clipped_pass_is_found_on_its_curve_by_its_own_vertices() {
+        let curve = [[0., 0.], [1., 0.], [2., 1.], [3., 1.]];
+        assert_eq!(locate(&curve, &curve, 0.), Some((0., 3.)));
+        let pass = [[0.5, 0.], [1., 0.], [2., 1.], [2.5, 1.]];
+        assert_eq!(locate(&pass, &curve, 0.), Some((0.5, 2.5)));
+        // Not before the end of the pass cut from the curve before it.
+        assert_eq!(locate(&pass, &curve, 0.75), None);
+        // Within one chord, no vertex of the curve in it.
+        assert_eq!(
+            locate(&[[2.25, 1.], [2.75, 1.]], &curve, 0.),
+            Some((2.25, 2.75))
+        );
+        // The other way, or beside the curve, it is no pass of it.
+        assert_eq!(locate(&[[2.75, 1.], [2.25, 1.]], &curve, 0.), None);
+        assert_eq!(locate(&[[2.25, 1.1], [2.75, 1.1]], &curve, 0.), None);
+        // A line cut there, back and there again: the first time over, and
+        // after that the second.
+        let again = [[0., 0.], [1., 0.], [0., 0.], [1., 0.]];
+        let there = [[0., 0.], [1., 0.]];
+        assert_eq!(locate(&there, &again, 0.), Some((0., 1.)));
+        assert_eq!(locate(&there, &again, 1.), Some((2., 3.)));
+    }
+
+    /// The two chordings of a spiral lie on one curve: each vertex of either
+    /// is within the other's own chord error of it, also where the pitch
+    /// follows the slope (a cone of 45 degrees inside radius 12, flat
+    /// outside: the pitch changes there from 0.35 to 0.5 mm).
+    #[test]
+    fn a_finer_spiral_is_the_same_spiral() {
+        let s = 0.002;
+        let rim = |k: usize, r: f64| {
+            let a = TAU * (k % 90) as f64 / 90.;
+            [r * a.cos(), r * a.sin(), 0.]
+        };
+        let mut mesh = vec![];
+        for k in 0..90 {
+            let (a, b, c, d) = (rim(k, 12.), rim(k + 1, 12.), rim(k + 1, 30.), rim(k, 30.));
+            mesh.extend([[[0., 0., 12.], a, b], [a, d, c], [a, c, b]]);
+        }
+        let never = || false;
+        let plain = |outward| super::spiral([0., 0.], 0., 8., 0.5, outward, true, s, Some(s / 4.));
+        let (sloped, _) = super::spiral_sloped(
+            [0., 0.],
+            4.,
+            16.,
+            0.5,
+            false,
+            false,
+            s,
+            Some(s / 4.),
+            &mesh,
+            1.,
+            1e-9,
+            &never,
+        )
+        .unwrap();
+        for (own, finer) in [plain(true).unwrap(), plain(false).unwrap(), sloped] {
+            let finer = finer.unwrap();
+            assert_eq!(finer.points.len(), finer.at.len());
+            // Chords of a quarter of the height above the chord are half as
+            // long: twice as many, but for the first turn's.
+            let ratio = finer.points.len() as f64 / own.len() as f64;
+            assert!((1.9..=2.1).contains(&ratio), "{ratio}");
+            assert_eq!(finer.points.first(), own.first());
+            assert_eq!(finer.points.last(), own.last());
+            assert_eq!(finer.at[0], 0.);
+            assert_eq!(finer.at.last(), Some(&((own.len() - 1) as f64)));
+            assert!(finer.at.windows(2).all(|w| w[0] < w[1]));
+            // Against the stretch it says it is on. The radius grows along a
+            // chord, so a chord is a little higher at its far end than at
+            // the radius its step was taken for: 1.1 covers it (but for the
+            // first turn, where the radius grows by its own size: 2).
+            for (p, at) in finer.points.iter().zip(&finer.at) {
+                let k = (*at as usize).min(own.len() - 2);
+                let most = if p[0].hypot(p[1]) > 1. { 1.1 } else { 2. };
+                assert!(off(*p, &own[k..=k + 1]) <= most * s, "{at}");
+            }
+            for (k, p) in own.iter().enumerate() {
+                let next = finer.at.partition_point(|&a| a <= k as f64);
+                let next = next.clamp(1, finer.at.len() - 1);
+                let most = if p[0].hypot(p[1]) > 1. { 1.1 } else { 2. };
+                let chord = &finer.points[next - 1..=next];
+                assert!(off(*p, chord) <= most * s / 4., "{k}");
+            }
+        }
+    }
+
+    /// Between arcs of radius 33 and 37.998 mm over 21 degrees, a stepover
+    /// of 1 mm and a path error of 0.005 mm. The paths' own chords are 11 and
+    /// 12 (steps of 2 acos(1 - 0.005 / R) = 0.034817 and 0.032445 rad in
+    /// 0.366519), so half way along the inner path is in the middle of a
+    /// chord, 33 (1 - cos 0.016660) = 0.00458 inside its circle, and the
+    /// outer one at a vertex: 5.00258 mm apart, 6 gaps, 7 passes. The finer
+    /// paths (0.0009375 mm) are at most 4.998 + 0.00094 = 4.99894 mm apart:
+    /// 5 gaps, 6 passes, elsewhere. Blended as one morph they are the same 7,
+    /// 4.998 / 6 = 0.833 mm apart, point for point.
+    #[test]
+    fn a_morph_in_finer_chords_has_the_same_passes() {
+        let never = || false;
+        let sweep = 21f64.to_radians();
+        let path = |r: f64, index: usize| {
+            let start = PI / 2. + sweep / 2.;
+            let arc = TracePath {
+                start_mm: [r * start.cos(), r * start.sin()],
+                segments: vec![TraceSegment::Arc {
+                    center_mm: [0., 0.],
+                    sweep_rad: -sweep,
+                }],
+            };
+            let (own, finer) = flatten(&arc, index, 0.005, Some(0.0009375), 1e-4).unwrap();
+            (own, finer.unwrap())
+        };
+        let ((a, fine_a), (b, fine_b)) = (path(33., 0), path(37.998, 1));
+        assert_eq!((a.len(), b.len()), (12, 13));
+        let count = |a: &[[f64; 2]], b: &[[f64; 2]]| {
+            let (passes, _) = morph(a, b, 1., 0.5, None, None, 2., false, 1e-4, &never).unwrap();
+            passes.len()
+        };
+        assert_eq!(count(&a, &b), 7);
+        assert_eq!(count(&fine_a.points, &fine_b.points), 6);
+        let finer = Some((fine_a.points.as_slice(), fine_b.points.as_slice(), None));
+        let (own, finer, made) =
+            super::morph(&a, &b, 1., 0.5, None, finer, None, 2., false, 1e-4, &never).unwrap();
+        assert_eq!((own.len(), finer.len(), made.levels), (7, 7, 7));
+        for (k, (own, finer)) in own.iter().zip(&finer).enumerate() {
+            assert_eq!(own.len(), finer.len());
+            let circle = 33. + k as f64 * 0.833;
+            for (pass, error) in [(own, 0.005), (finer, 0.0009375)] {
+                for p in pass {
+                    // On the chords, so within their error inside the circle.
+                    let inside = circle - p[0].hypot(p[1]);
+                    assert!((-1e-6..=error + 1e-6).contains(&inside), "{k}: {inside}");
+                }
+            }
+        }
     }
 
     #[test]

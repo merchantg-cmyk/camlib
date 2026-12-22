@@ -2307,15 +2307,20 @@ one depth to within rounding (the heights of a pass lifted onto a level CAD
 face come out a few 1e-15 mm apart, and a level facet's own corners likewise;
 what they differ by is counted in the arc's band), and one arc takes up to
 128 chords: a circle projected on a flat top is three arcs (#23; it was 284
-lines). The unfitted (full path-error) chords are kept alongside the finer
-ones (`FINE_CHORD` = 3/16 of the path error), so on passes where no arc or
-helix pays for the finer chords—such as a sloping plane—the planner falls
-back to the unfitted chords and `fit_arcs=True` adds no blocks compared with
-`fit_arcs=False`. Beside the part, where the ball rests on the machining base
-and on no face, level runs are fitted as well (#40): the ball cannot go below
-the base, so there is nothing more to bound a chord against (a spiral round a
-60 x 50 mm block: 209 arcs there for 850 of its 2,350 lines; the rest is
-where the ball rolls over the block's edge).
+lines). A `Spiral`, `Project` or `Morph` pass is chorded twice from the same
+curve: at the whole path error, as without the option, and at 3/16 of it, to
+leave room for the arcs. The passes themselves (how many, where, and how they
+are linked) are those of `fit_arcs=False`. A pass is cut in the finer chords
+only where the arcs make that fewer moves; where none fits, as on a sloping
+plane, it is cut move for move as without the option, so `fit_arcs=True` adds
+no blocks. Passes cut as arcs beside passes cut as chords are the stepover
+apart to within the path error. Where the pass at the whole path error cannot
+be planned, the finer one, which is proven on its own, is cut. Beside the
+part, where the ball rests on the machining base and on no face, level runs
+are fitted as well (#40): the ball cannot go below the base, so there is
+nothing more to bound a chord against (a spiral round a 60 x 50 mm block: 209
+arcs there for 850 of its 2,350 lines; the rest is where the ball rolls over
+the block's edge).
 
 `fit_helices=True` (with `fit_arcs`, #40) also fits runs that climb: a turn of
 a spiral on a slope is cut as a helix, a G2/G3 block with a Z word, its

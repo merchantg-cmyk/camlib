@@ -830,3 +830,216 @@ fn fit_arcs_costs_no_moves_on_sloping_roof_for_spiral_project_and_morph() {
         cut_count(&mo_off),
     );
 }
+
+/// Quads (corners counter-clockwise seen from above) as a surface with no error of its own.
+fn sheet(model: &str, quads: &[[[f64; 3]; 4]]) -> camlib::surface::SurfaceMesh {
+    camlib::surface::SurfaceMesh {
+        version: 1,
+        units: "mm".into(),
+        triangles: std::sync::Arc::new(quads.iter().flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]]).collect()),
+        surface_error_mm: 0.,
+        source: serde_json::json!({"model": model, "revision": "1"}),
+    }
+}
+
+/// A plane rising 1 in 4 along X, from Z2 to Z6: no run of a curved pass over it is level.
+fn rising() -> camlib::surface::SurfaceMesh {
+    sheet("rising", &[[[0., 0., 2.], [16., 0., 6.], [16., 16., 6.], [0., 16., 2.]]])
+}
+
+fn level() -> camlib::surface::SurfaceMesh {
+    sheet("level", &[[[0., 0., 6.], [16., 0., 6.], [16., 16., 6.], [0., 16., 6.]]])
+}
+
+/// The centre of `arc_rails`.
+const RAILS: [f64; 2] = [8., -27.];
+
+/// A morph, 1 mm stepover, between arcs of radius 33 and 37.998 mm over 21 degrees. With the fixture's path error of
+/// 0.005 mm the arcs are 11 and 12 chords (steps of 2 acos(1 - 0.005 / R) = 0.034817 and 0.032445 rad in 0.366519).
+/// Half way along, the inner path is in the middle of a chord, 33 (1 - cos 0.016660) = 0.00458 mm inside its circle,
+/// and the outer one at a vertex: 5.00258 mm apart, so 6 gaps and 7 passes, 4.998 / 6 = 0.833 mm apart. Chorded at
+/// 3/16 of the path error, 0.0009375 mm, the two are at most 4.998 + 0.00094 = 4.99894 mm apart: 5 gaps and 6 passes,
+/// 0.9996 mm apart. The finer passes and the others are then at other radii.
+fn arc_rails(m: &StreamManifest, surface: camlib::surface::SurfaceMesh) -> ParallelOperation {
+    let start = (90f64 + 21. / 2.).to_radians();
+    let arc = |r: f64| TracePath {
+        start_mm: [RAILS[0] + r * start.cos(), RAILS[1] + r * start.sin()],
+        segments: vec![TraceSegment::Arc { center_mm: RAILS, sweep_rad: -21f64.to_radians() }],
+    };
+    let mut op = operation(
+        m,
+        FinishPattern::Morph {
+            from: arc(33.),
+            to: arc(37.998),
+            skip_crowded_passes: false,
+            start_side: None,
+            end_side: None,
+        },
+    );
+    op.surface = surface;
+    op.stepover_mm = 1.;
+    assert_eq!(op.path_error_mm, 0.005);
+    op
+}
+
+/// The passes cut (runs of cuts with nothing else between them): the least and the greatest distance of their moves'
+/// ends from the centre of `arc_rails`, and whether an arc is among them.
+fn cut_radii(motions: &[Motion]) -> Vec<(f64, f64, bool)> {
+    motions
+        .split(|m| m.kind != MoveKind::Cut)
+        .filter(|cuts| !cuts.is_empty())
+        .map(|cuts| {
+            let radii = cuts
+                .iter()
+                .flat_map(|m| [m.curve.start(), m.curve.end()])
+                .map(|p| (p[0] - RAILS[0]).hypot(p[1] - RAILS[1]));
+            let (low, high) = radii.fold((f64::INFINITY, 0f64), |(low, high), r| (low.min(r), high.max(r)));
+            let arcs = cuts.iter().any(|m| matches!(m.curve, camlib::motion::Curve::Arc { .. }));
+            (low, high, arcs)
+        })
+        .collect()
+}
+
+/// #23: a morph whose finer chords would make another number of passes (`arc_rails`), on a slope where no arc fits.
+/// Matched by their ends, finer pass to nearest other, the passes were cut at 0, 0.83, 1.67, 2.50, 4.00 and 5.00 mm:
+/// 1.5 mm apart where 1 mm was asked. They are the 7 passes cut without the option, move for move.
+#[test]
+fn a_morph_falls_back_to_all_its_passes_where_the_finer_chords_would_make_fewer() {
+    let m = fixture();
+    let op = arc_rails(&m, rising());
+    let (off, _, _) = run_on_block(&m, op.clone(), 8.);
+    let (on, report, _) = run_on_block(&m, ParallelOperation { fit_arcs: true, ..op }, 8.);
+    assert_eq!(report["rows"], 7, "{report}");
+    let passes = cut_radii(&on);
+    assert_eq!(passes.len(), 7, "{passes:?}");
+    for (k, (low, high, _)) in passes.iter().enumerate() {
+        // Every end is on the chords, so at most the path error inside the pass's circle.
+        let circle = 33. + 0.833 * k as f64;
+        assert!(*low > circle - 0.005 && *high < circle + 1e-6, "pass {k}: {low}..{high}");
+    }
+    assert_eq!(on, off);
+}
+
+/// The same morph over a level that rises 1 in 5 beyond Y8.5: the first three passes (Y up to 34.666 - 27 = 7.67) are
+/// level and cut as arcs, the last three (Y from 36.332 cos 10.5 - 27 = 8.72) climb and are cut in their own chords.
+/// Arcs beside chords, the passes are still 0.833 mm apart, to within the path error, and nowhere more than asked.
+#[test]
+fn passes_cut_as_arcs_are_as_far_from_unfitted_ones_as_from_each_other() {
+    let m = fixture();
+    let bent = sheet(
+        "bent",
+        &[
+            [[0., 0., 6.], [16., 0., 6.], [16., 8.5, 6.], [0., 8.5, 6.]],
+            [[0., 8.5, 6.], [16., 8.5, 6.], [16., 16., 7.5], [0., 16., 7.5]],
+        ],
+    );
+    let op = arc_rails(&m, bent);
+    let (off, _, _) = run_on_block(&m, op.clone(), 8.);
+    let (on, report, _) = run_on_block(&m, ParallelOperation { fit_arcs: true, ..op }, 8.);
+    let passes = cut_radii(&on);
+    assert_eq!(passes.len(), 7, "{report}");
+    for (k, (low, high, arcs)) in passes.iter().enumerate() {
+        match k {
+            0..=2 => assert!(*arcs, "pass {k} is level"),
+            4..=6 => assert!(!arcs, "pass {k} climbs"),
+            _ => {}
+        }
+        let circle = 33. + 0.833 * k as f64;
+        assert!(*low > circle - 0.005 && *high < circle + 0.005, "pass {k}: {low}..{high}");
+    }
+    for w in passes.windows(2) {
+        let gap = w[1].1 - w[0].0;
+        assert!(gap <= 1., "{gap} mm between passes");
+    }
+    let cuts = |motions: &[Motion]| motions.iter().filter(|m| m.kind == MoveKind::Cut).count();
+    assert!(cuts(&on) < cuts(&off), "{} of {}", cuts(&on), cuts(&off));
+}
+
+/// #23: where no arc fits, `fit_arcs` changes nothing at all: the same moves, not only as many. So the path error is
+/// spent once, on the chords, as without the option: none of it goes to fitting or merging those chords again.
+#[test]
+fn where_no_arc_fits_the_moves_are_those_without_the_option() {
+    let m = fixture();
+    let mut spiral = operation(
+        &m,
+        FinishPattern::Spiral {
+            center_mm: [8., 8.],
+            inner_radius_mm: 0.,
+            outer_radius_mm: Some(6.),
+            outward: false,
+            clockwise: true,
+        },
+    );
+    spiral.stepover_mm = 1.;
+    let sloped = ParallelOperation { slope_aware_stepover: true, ..spiral.clone() };
+    let circle = TracePath {
+        start_mm: [12., 8.],
+        segments: vec![TraceSegment::Arc { center_mm: [8., 8.], sweep_rad: 2. * PI }],
+    };
+    let project = operation(&m, FinishPattern::Project { paths: vec![circle] });
+    for op in [spiral, sloped, project] {
+        let op = ParallelOperation { surface: rising(), ..op };
+        let (off, _, _) = run_on_block(&m, op.clone(), 8.);
+        let (on, report, _) = run_on_block(&m, ParallelOperation { fit_arcs: true, ..op }, 8.);
+        assert_eq!(report["fitted_arcs"].as_u64().unwrap_or(0), 0, "{report}");
+        assert_eq!(on, off, "{}", report["strategy"]);
+    }
+}
+
+/// A flat end mill has no arcs fitted, so its passes have only their own chords, at the whole path error. They were
+/// merged as finer ones, by another 13/16 of it: the 0.5 mm chords of a 33 mm radius pass turn by 0.013 rad on average,
+/// so two of them have their middle vertex 0.25 x 0.013 = 0.003 mm off one, within the 0.0041 mm that allowed.
+#[test]
+fn a_flat_end_mill_does_not_spend_the_path_error_twice() {
+    let mut m = fixture();
+    m.tools[0].cutter.shape = camlib::tool::CutterShape::Flat;
+    let op = arc_rails(&m, level());
+    let (off, _, _) = run_on_block(&m, op.clone(), 8.);
+    let (on, _, _) = run_on_block(&m, ParallelOperation { fit_arcs: true, ..op }, 8.);
+    assert_eq!(on, off);
+}
+
+/// A spiral clipped to the stock (grown by the cutter's radius) leaves its corners in many passes. They are the passes
+/// cut without the option, in place and number, each in the chords that take fewer moves.
+#[test]
+fn a_clipped_spiral_has_the_same_passes_with_arcs() {
+    let m = fixture();
+    let mut op = operation(
+        &m,
+        FinishPattern::Spiral {
+            center_mm: [8., 8.],
+            inner_radius_mm: 0.,
+            outer_radius_mm: None,
+            outward: true,
+            clockwise: false,
+        },
+    );
+    op.surface = level();
+    op.floor_z_mm = 5.9;
+    op.stepover_mm = 1.;
+    let (off, off_report, _) = run_on_block(&m, op.clone(), 8.);
+    let (on, on_report, _) = run_on_block(&m, ParallelOperation { fit_arcs: true, ..op }, 8.);
+    assert!(off_report["rows"].as_u64().unwrap() > 10, "{off_report}");
+    assert_eq!(on_report["rows"], off_report["rows"]);
+    assert!(on_report["fitted_arcs"].as_u64().unwrap() > 10, "{on_report}");
+    let passes = |motions: &[Motion]| -> Vec<Vec<Motion>> {
+        motions
+            .split(|m| m.kind == MoveKind::Rapid)
+            .map(|run| run.iter().filter(|m| m.kind == MoveKind::Cut).cloned().collect::<Vec<_>>())
+            .filter(|cuts| !cuts.is_empty())
+            .collect()
+    };
+    let (on, off) = (passes(&on), passes(&off));
+    assert_eq!(on.len(), off.len());
+    for (k, (on, off)) in on.iter().zip(&off).enumerate() {
+        assert!(on.len() <= off.len(), "pass {k}: {} of {}", on.len(), off.len());
+        // The clipped ends are on the edge, where the curve or its chord crosses it. The two are at most 0.005 mm
+        // apart, and no pass here meets the edge at less than 1 in 20 (3 degrees): within 0.1 mm along it.
+        let (a, b) = (on[0].curve.start(), off[0].curve.start());
+        let shift = (a[0] - b[0]).hypot(a[1] - b[1]);
+        assert!(shift < 0.1, "pass {k} starts {shift} mm away");
+        for p in on.iter().flat_map(|m| [m.curve.start(), m.curve.end()]) {
+            assert!((0..2).all(|i| p[i] > -2.005 && p[i] < 18.005), "pass {k}: {p:?}");
+        }
+    }
+}
