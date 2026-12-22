@@ -1555,14 +1555,7 @@ mod tests {
         sagitta: f64,
     ) -> Result<Vec<[f64; 2]>, String> {
         super::spiral(
-            center,
-            inner,
-            outer,
-            pitch,
-            outward,
-            clockwise,
-            sagitta,
-            None,
+            center, inner, outer, pitch, outward, clockwise, sagitta, None,
         )
         .map(|(points, _)| points)
     }
@@ -1582,18 +1575,8 @@ mod tests {
         cancel: &impl crate::stock::CancelSignal,
     ) -> Result<(Vec<[f64; 2]>, f64), String> {
         super::spiral_sloped(
-            center,
-            inner,
-            outer,
-            pitch,
-            outward,
-            clockwise,
-            sagitta,
-            None,
-            triangles,
-            reach,
-            guard,
-            cancel,
+            center, inner, outer, pitch, outward, clockwise, sagitta, None, triangles, reach,
+            guard, cancel,
         )
         .map(|((points, _), least)| (points, least))
     }
@@ -1612,17 +1595,7 @@ mod tests {
         cancel: &impl crate::stock::CancelSignal,
     ) -> Result<(Curves, Morphed), String> {
         super::morph(
-            a,
-            b,
-            stepover,
-            spacing,
-            sides,
-            None,
-            touch,
-            reach,
-            thin,
-            guard,
-            cancel,
+            a, b, stepover, spacing, sides, None, touch, reach, thin, guard, cancel,
         )
         .map(|(passes, _, made)| (passes, made))
     }
