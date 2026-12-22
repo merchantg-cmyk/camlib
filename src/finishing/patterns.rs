@@ -1635,11 +1635,11 @@ mod tests {
         // = 9.33013: the half way point is outside, and so is the point at
         // 20 degrees (9.39693, 3.42020). From (8.66025, 5) at 30 degrees the
         // last chord leaves at (9.33013 - 8.66025) / (9.39693 - 8.66025) =
-        // 0.90932 of the way to it: Y 5 - 0.90932 x 1.57980 = 3.56346.
+        // 0.90933 of the way to it: Y 5 - 0.90933 x 1.57980 = 3.56345.
         let bounds = Some(([-20., -20.], [9.33013, 20.]));
         let edge = finer.stretch(0.5, 1., bounds);
         assert_eq!(edge.len(), 2);
-        assert!(near(edge[0], [9.33013, 3.56346]), "{edge:?}");
+        assert!(near(edge[0], [9.33013, 3.56345]), "{edge:?}");
         assert_eq!(edge[1], finer.points[3]);
         // The same at a pass's end, the curve run the other way.
         let mut back = finer.reversed(2).stretch(0., 0.5, bounds);
