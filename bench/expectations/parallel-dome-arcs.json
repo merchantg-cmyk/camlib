@@ -2,24 +2,24 @@
   "name": "parallel-dome-arcs",
   "operations": {
     "finish": {
-      "air_cut_mm": 918.091,
-      "cut_mm": 7780.787,
-      "cycle_seconds_exact_stop": 836.612,
-      "cycle_seconds_tangent": 830.152,
+      "air_cut_mm": 959.209,
+      "cut_mm": 7780.786,
+      "cycle_seconds_exact_stop": 832.863,
+      "cycle_seconds_tangent": 826.223,
       "link_mm": 0.0,
-      "moves": 2517,
+      "moves": 2170,
       "plunges": 3,
       "rapid_mm": 130.96,
-      "removed_mm3": 885.809,
+      "removed_mm3": 885.233,
       "retracts": 6
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 836.612,
-    "cycle_seconds_tangent": 830.152,
+    "cycle_seconds_exact_stop": 832.863,
+    "cycle_seconds_tangent": 826.223,
     "material": null,
-    "moves": 2517,
+    "moves": 2170,
     "post_error": null,
-    "posted_blocks": 2541
+    "posted_blocks": 2194
   }
 }
